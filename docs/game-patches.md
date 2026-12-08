@@ -36,7 +36,7 @@ Game patch id (`/data/vivr/ps5-fg-patch-<id>`) to its section.
 - `skipintro` — [Skip intro logos](#skip-intro-logos-skipintro)
 - `closefix` — [Close game fix](#close-game-fix-closefix)
 - `lod-75`, `lod-50` — [Draw distance](#draw-distance-lod-75-lod-50)
-- `rt-sun`, `rt-sun-pro`, `rt-sun-off`, `bvh-pro`, `bvh-base` — [The PS5 Pro look](#the-ps5-pro-look-ray-traced-sun-shadows-sun-map-bvh-rt-sun-rt-sun-pro-rt-sun-off-bvh-pro-bvh-base)
+- `rt-sun`, `rt-sun-pro`, `rt-sun-off`, `bvh-pro`, `bvh-base`, `gi-pro`, `gi-base`, `alpha-pro`, `alpha-base`, `sunmap-4096`, `soft-pro` — [The PS5 Pro look](#the-ps5-pro-look-ray-traced-sun-shadows-sun-map-bvh-gi-shadow-alpha)
 - `fp-toggle` — [First person on foot](#first-person-on-foot-fp-toggle)
 - `fp-fov-vr` — [First person FOV, VR 70](#first-person-fov-vr-70-fp-fov-vr)
 - `res-1368`, `res-1344`, `res-1296`, `res-1116`, `res-1080`, `res-720` — [Render resolution](#render-resolution-res-1368--1344--1296--1116--1080--720)
@@ -46,7 +46,7 @@ Game patch id (`/data/vivr/ps5-fg-patch-<id>`) to its section.
 - `exposure-fast` — [Fast exposure adaptation](#fast-exposure-adaptation-exposure-fast)
 - `stealth-expo-off` — [No stealth exposure](#no-stealth-exposure-stealth-expo-off)
 - `prone` — [Prone](#prone-prone)
-- `vol-low`, `rtshadows-off`, `bvh-low`, `shadows-1280`, `reflections-half` — [GPU headroom](#gpu-headroom-vol-low-rtshadows-off-bvh-low-shadows-1280-reflections-half)
+- `vol-low`, `rtshadows-off`, `soft-fast`, `bvh-low`, `shadows-1280`, `reflections-half` — [GPU headroom](#gpu-headroom-vol-low-rtshadows-off-bvh-low-shadows-1280-reflections-half)
 - `blink-off` — [blink-off: no camera-cut blink](#blink-off-no-camera-cut-blink-c111u)
 - `haze-live` — [Heat haze switch](#heat-haze-switch-haze-live)
 - `script-tick` — [Script tick — Fly like Superman](#script-tick--fly-like-superman-script-tick)
@@ -323,7 +323,7 @@ markedly so at 50 % (variant note).
 
 **Status:** 75 % exercised in the 2026-12-10 Pro-look club test; 50 % not separately measured.
 
-## The PS5 Pro look: ray-traced sun shadows, sun map, BVH (rt-sun, rt-sun-pro, rt-sun-off, bvh-pro, bvh-base)
+## The PS5 Pro look: ray-traced sun shadows, sun map, BVH, GI, shadow alpha
 
 **Purpose.** Put the PS5 Pro's ray-traced sun shadows (and its BVH / sun-shadow-map tiers) onto the base preset, or
 pick a tier for a VR launch. A PS5 Pro only.
@@ -332,8 +332,8 @@ pick a tier for a VR launch. A PS5 Pro only.
 fixed tier instead: the `cmp` with 0 becomes `test rsp,rsp` ("not zero") or `cmp rsp,rsp` ("zero") for tier 0
 (`rt_sun_tier`, 42c4003). One tier read (0x3ce6abd, also a `ps5-preset` site) picks all nine Pro fields together, so
 no source sets the Pro's fields apart — each is set at its own readers, as `rt_sun` is (RE 2026-12-05, 987c6d2). The
-sun shadow map quality is settings `+0xc64` (read once by the settings apply 0x4374417; table 1536 / 1280 / 2048 /
-4096 at quality 0..3). BVH quality is settings `+0xcbc` (read at 0x437444f, funnel into 0xb119914). Console 2026-12-10
+sun shadow map quality is settings `+0xc64` (1536 / 1280 / 2048 / 4096 at quality 0..3), with two readers: see "The
+sun shadow map" below. BVH quality is settings `+0xcbc` (read at 0x437444f, funnel into 0xb119914). Console 2026-12-10
 (PS5 Pro, VR, the club): tier 2 cost ~10-12.6 ms a frame, tier 1 with 75 % draw distance ~3.3 ms, none 0-6 ms
 (42c4003, `make_xml.py`).
 
@@ -347,15 +347,76 @@ sun shadow map quality is settings `+0xc64` (read once by the settings apply 0x4
   the Pro graphics tier.
 - `bvh-pro` = `bvh(3)`, `bvh-base` = `bvh(2)`: the VR graphics page's RT detail PRO / BASE (one line at 0x437444f);
   its LOW is `bvh-low` (0, the default of BALANCED and PERFORMANCE since c114i).
-- `sun_map(q)` is one line at 0x4374417 — the same site as `shadows-1280`; `bvh(q)` shares 0x437444f with `bvh-low`.
+- `gi-pro` / `gi-base`, `alpha-pro` / `alpha-base` (2026-12-08): the VR graphics page's GI and Shadow alpha PRO on the
+  PS5 preset / BASE under the Pro tier. GlobalIlluminationQuality (`+0xc6c`) and ShadowAlphaShadowQuality (`+0xd60`)
+  are Medium (1) on the PS5 preset and High (2) on the Pro's (a live read of the settings block, ps5-mvfg #228). The GI
+  setter (0x4648f00) clamps to 0..3 and picks a 0x100-byte row of a table at 0xa1ca910; Medium and High differ in five
+  floats, which High doubles. Both go through settings hooks (below).
+- `sunmap-4096` = `sun_map(3)`, `soft-pro` = `settings_hook(0xd70, 3)` (2026-12-08): with `alpha-pro`, the VR
+  graphics page's Shadows PRO on the PS5 preset (the row was Shadow alpha until then), issue #228's shadow part: a 4096
+  sun map and the softest filter (ShadowSoftShadows `+0xd70` 0..3 = filter 2 / 7 / 11 / 12, issue #42, 12 seen live
+  there). The map stays out with RT sun shadows PRO (its 1536 goes in at the same hook); under the Pro tier PRO is the
+  tier's own, nothing patched. `shadows-1280` is left out under Shadows PRO (`gp_vr_pro_owns`).
+- `soft-fast` (2026-12-08): `rtshadows-off`'s third line until then (0x4374350, the settings apply's read of `+0xd70`
+  -> 0, filter 2; HSgod's `low_shadows` level 2 part, taken with level 3 as published, never measured on its own). The
+  loader puts it in exactly when `rtshadows-off` goes in (also when a VR launch leaves `rtshadows-off` to a PS Patch
+  System entry switched on over it), and leaves it out under Shadows PRO, whose write that read would undo. Ps5-mvfg
+  PR #248's row text for Soft Shadows says higher filtering is grainier and that frame generation makes it worse (not
+  checked here).
+- `sun_map(q)` writes the quality into the settings block (below) — the same code as `shadows-1280`, with another
+  value; `bvh(q)` shares 0x437444f with `bvh-low`.
   The VR-launch logic leaves a GPU-headroom patch out where a Pro row owns the same site (`gp_vr_pro_owns`, 987c6d2):
   BVH always (`bvh-low` goes in exactly when RT detail is LOW, whatever its switches), the sun shadow map with RT sun
-  PRO or under the Pro tier.
-- No cave. The VR rows are applied by the payload at a VR launch with PSSR live, deciding `ps5-preset` too
-  (`gp_vr_pro_*`, `native/one/patches.inc`). Risk: ~10 ms/frame at tier 2 in busy views; Pro only; experimental.
+  PRO, Shadows PRO or under the Pro tier.
+- `sun_map`, GI, shadow alpha and the soft filter have their settings hooks' code at 0x93694c0..0x9369537 (below); the
+  rest has no cave. The VR
+  rows are applied by the payload at a VR launch with PSSR live, deciding `ps5-preset` too (`gp_vr_pro_*`,
+  `native/one/patches.inc`). Risk: ~10 ms/frame at tier 2 in busy views; Pro only; experimental.
 
 **Status:** tier 1 / tier 2 / none measured on a PS5 Pro at the club (2026-12-10). The VR-page combinations are noted
 untested in `README` / `AGENTS` / `TODO` (987c6d2).
+
+### The sun shadow map and the settings hook (fixed 2026-12-08)
+
+**Symptom.** "Shadow maps 1280" made no measurable difference to GPU time (GPU headroom, below), and RT sun shadows
+PRO / OFF never changed the map they name. Until 2026-12-08 all three patched one line, 0x4374417 (HSgod's
+`low_shadows=1`), and that line doesn't pick the map.
+
+**Evidence** (ps5-mvfg issue #228, the eboot read again 2026-12-08). Settings `+0xc64` has two readers:
+
+- the settings apply, 0x4374417 (`mov eax,[rbx+0xc64]`): a table of 1536 / 1280 / 2048 / 4096 floats at 0x9eafca0,
+  stored as `1 / size`: the shadow filter's texel size, nothing else;
+- the shadow renderer, 0x332db2e (`mov ecx,[rdi+0x4c]`, the graphics sub-block at settings `+0xc18`): a jump table
+  to `mov ebx, 0x600 / 0x500 / 0x800 / 0x1000`, the map's own size.
+
+So the old line left the map at the preset's size and scaled the filter for another (`shadows-1280` on the base
+preset: a 2048 map filtered as 1280; `rt-sun-off` under the Pro tier: the Pro's 1536 map filtered as 2048).
+
+**Patch** (`make_xml.py settings_hook`). Each value goes into the settings block where the settings apply takes it,
+so every reader sees it. Three instructions in a row there, with `rbx` the settings block, are one setting's hook each:
+0x4373db4 (`mov eax,[rbx+0xe10]`) for GI, 0x4373dba (`lea r12,[rbx+0xc18]`, the site ZiZc3/VI-Patch#42 found holds
+where single loads don't) for the sun shadow map, 0x4373dc1 (`cmp [rip+0xa847cbd],eax`, data at 0xebbba84) for shadow
+alpha; and for the soft filter 0x4373dfb (`vmovss [rbp-0x6d4],xmm0`, 8 bytes), the next instruction no branch skips
+(0x4373dc7's `jne` skips 0x4373dc9), after the calls at 0x4373df1 / 0x4373df6. Each becomes a `jmp` to its own code in
+the padding (0x93694c0 / 0x93694e0 / 0x9369500 / 0x9369520, 21-23 bytes):
+`mov dword [rbx+off],value; <the replaced instruction>; jmp <the next one>` (the `cmp` with its displacement
+recomputed). Any combination goes in; two values of one setting can't (the second is skipped and logged). `rbx` is the
+settings block from the hooks to 0x4374417 (only calls in between); no register or flag changes. The same form at
+0x4373dba with four values (GI, shadow alpha, the sun map at 3, the soft filter) ran across several launches on a PS5
+Pro (issue #228), a live read showing exactly those values set. A re-apply from the game's menu runs the hooks again.
+
+**Tested** (PS5 Pro, VR, 2026-12-08, the settings block read live after each launch): Pro tier + RT sun OFF gave
+`+0xc64` 2 (2048), GI and shadow alpha 2 (the tier's own); BALANCED + GI PRO + Shadow alpha PRO gave `+0xc64` 1
+(1280), GI 2, shadow alpha 2, all three from the hooks. Both launches ran clean: 91 flips a second, none skipped,
+no catch-ups. No A/B of the cost: each launch changed more than these rows.
+
+**Ruled out.** One shared hook reading the values from slots in the padding (2026-12-08): the game's code pages are
+execute-only, and the game closed 4 s after start, as soon as the settings were applied (loader: "the launch hook
+did not complete"; `TODO.md` has c110 crashing the same way). The code holds its values as immediates now.
+
+**Risk.** A bigger map than the preset's costs GPU time where it was free before (`rt-sun-off` under the Pro tier:
+1536 → 2048); a smaller one saves it (`shadows-1280` on the base preset: 2048 → 1280). GI and shadow alpha PRO cost GPU
+time on the PS5 preset (off by default; ps5-mvfg issue #228 has flat measurements). Another settings hook on one of the three sites from the PS Patch System writes after the loader and wins there.
 
 ## First person on foot (fp-toggle)
 
@@ -505,12 +566,13 @@ published.
 
 - `vol-low`: volumetric fog, clouds and light shafts at their lowest raymarch and lighting quality — two reads zeroed
   at 0x43741b9 / 0x43741c5 (HSgod's `low_volumetric`).
-- `rtshadows-off`: ray-traced dynamic and LOD-light shadows off, the fast soft-shadow filter — three lines at
-  0x45bc678, 0x332e07d, 0x4374350 (HSgod's `low_shadows` level 3 without its smaller sun map).
+- `rtshadows-off`: ray-traced dynamic and LOD-light shadows off — two lines at 0x45bc678, 0x332e07d; with it the
+  fast soft-shadow filter, `soft-fast`, 0x4374350 (HSgod's `low_shadows` level 3 without its smaller sun map; one
+  patch of three lines until 2026-12-08, split so the Shadows row's PRO can keep the softest filter).
 - `bvh-low`: the ray-tracing geometry tree at its lowest quality — one line at 0x437444f (HSgod's `low_bvh`). Shares
   the site with `bvh(q)` above; a Pro's VR launch with PSSR leaves it out (the preset's BVH row decides, c112g).
-- `shadows-1280`: directional shadow maps 1280 (tier 1) instead of 2048 / 4096 — one line at 0x4374417 (HSgod's
-  `low_shadows=1`). Shares the site with `sun_map(q)` above.
+- `shadows-1280`: directional shadow maps 1280 (tier 1) instead of 2048 / 4096 — `sun_map(1)` since 2026-12-08 (above;
+  before, HSgod's `low_shadows=1` line at 0x4374417 changed only the filter's texel size, not the map).
 - `reflections-half`: reflection map 128 instead of 256 — one line at 0x4373f11 (HSgod's `low_reflections`).
 
 Measured as a group, not individually. Console 2026-12-04 (`docs/vr-tests.md`, c101 vs c102, PSSR 52 %, a quiet spot,
@@ -518,7 +580,8 @@ Measured as a group, not individually. Console 2026-12-04 (`docs/vr-tests.md`, c
 (2026-12-05, PSSR 52 %): 48 % of frames late without vs 65 % with — within the run-to-run swing. Over four launches
 they made no measurable difference to head-turn hitches (`native/one/patches.inc`, `docs/vr-tests.md`).
 
-**Patch.** As above, no cave. VR set. Menu rows: `vol-low` is VR patches > Volumetrics (`VRP_GROUPS` `IT_VRPVOL`, AUTO /
+**Patch.** As above; no cave, except `shadows-1280`, whose settings hook has its code in the padding at 0x93694e0
+(`sun_map`, above). VR set. Menu rows: `vol-low` is VR patches > Volumetrics (`VRP_GROUPS` `IT_VRPVOL`, AUTO /
 NORMAL / LOW); the other four are VR patches > GPU headroom (`VRP_GROUPS` `IT_VRPHEAD`, AUTO / OFF / ON). A PS5 Pro
 leaves the GPU-headroom four (and `vol-low`) out of a VR launch by default (`gp_vr_pro_out`), unless
 `/data/vivr/ps5-fg-patch-<id>-on` (the row's ON), because the PS5 preset already lacks most of what they cut, and "No
@@ -600,7 +663,9 @@ Learned while finding the patches above; runtime addresses, 01.002.001.
 | 0x66e6b90 | the PSSR upscaler's vtable (VA 0x62e6b90) | `+0x58` = `PSSR::GetRenderDimensions`; multiplies the output size by the preset scale at 0x66e6c07 (every render-size query). `pssr-NN` jumps from 0x66e6bc5 to the scale stub |
 | 0x68b0f40 | the upscaler choice (VA 0x64b0f40) | takes the fallback (non-PSSR) upscaler, the one frame generation reads motion vectors from, when PSSR is unavailable |
 | settings +0x134 / +0x544 | RtDirectionalShadows tier (and a copy) | base preset 0, PS5 Pro preset 2; six readers (`rt_sun_tier`); `rt-sun` family loads a fixed tier |
-| settings +0xc64 | sun shadow map quality | read once by the settings apply (0x4374417); table 1536 / 1280 / 2048 / 4096 at quality 0..3 |
+| settings +0xc64 | sun shadow map quality | 1536 / 1280 / 2048 / 4096 at quality 0..3; the settings apply (0x4374417) makes it the filter's texel size, the shadow renderer (0x332db2e, sub-block `+0xc18` + 0x4c) the map size; its settings hook writes it at 0x4373dba |
+| settings +0xc6c / +0xd60 | GI / shadow alpha quality | Medium (1) on the PS5 preset, High (2) the Pro's; their settings hooks write them (0x4373db4 / 0x4373dc1) |
+| 0x4373db4 / 0x4373dba / 0x4373dc1 | the settings apply's `mov eax,[rbx+0xe10]` / `lea r12,[rbx+0xc18]` / `cmp [rip+..],eax` | the settings hooks' sites (GI / sun map / shadow alpha): the block can be written here and every reader sees it (VI-Patch#42, ps5-mvfg #228) |
 | settings +0xcbc | BVH (ray-tracing geometry) quality | read at 0x437444f, funnels into 0xb119914 (VA 0xad19914); Pro 3, base preset 2, lowest 0 |
 | settings +0xce8 | LOD (draw-distance) scale | copied by the settings apply (0x4373f47) to the global the streaming / LOD code read; draw-distance and `rt-sun` patches store a fixed value instead |
 | settings +0x528 | motion-blur setting | read as `mov al,[rax+0x528]` at 0x4467792 and 0x68bbf36; `noblur` zeroes al |

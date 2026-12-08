@@ -423,7 +423,7 @@ static void test_apply(const char *repo_xml) {
     CHECK(u->state == UP_APPLIED && g_mem[FP_CAVE_VA + 0x10] == 0xcc, "Cave: %d %s", u->state, u->why);
     { /* and its line is among the ranges frame generation keeps clear of (up_written_ranges, cave.inc) */
         uint32_t va[64], len[64];
-        const int n = up_written_ranges(va, len, 64);
+        const int n = up_written_ranges(0, UINT32_MAX, va, len, 64);
         int seen = 0;
         for (int i = 0; i < n; i++)
             seen |= va[i] == FP_CAVE_VA + 0x10 && len[i] == 1;
@@ -596,12 +596,74 @@ static void test_psp_ranges(void) {
         printf("note: could not remove %s\n", g_dir);
 }
 
+/* more entries than the list holds (UP_MAX): the rest counted as left out (ps5-mvfg issue #228: they were dropped
+ * with only "(the list is full)" in the log) */
+static void test_full(void) {
+    snprintf(g_dir, sizeof(g_dir), "/tmp/up-full-XXXXXX");
+    if (!mkdtemp(g_dir)) {
+        CHECK(0, "mkdtemp");
+        return;
+    }
+    snprintf(g_psp, sizeof(g_psp), "%s/none.xml", g_dir);
+    snprintf(g_ours, sizeof(g_ours), "%s/patches", g_dir);
+    mkdir(g_ours, 0777);
+    const int n = UP_MAX + 5;
+    char *x = malloc((size_t)n * 200 + 200);
+    size_t at = (size_t)sprintf(x, "<Patch><TitleID><ID>PPSA38500</ID></TitleID>\n");
+    for (int i = 0; i < n; i++)
+        at += (size_t)sprintf(x + at, "<Metadata Name=\"E%d\" AppVer=\"01.002.001\"><PatchList><Line Type=\"bytes\" "
+                                      "Address=\"%#x\" Value=\"90\"/></PatchList></Metadata>\n",
+                              i, 0x500000 + 16 * i);
+    strcpy(x + at, "</Patch>\n");
+    char p[400];
+    snprintf(p, sizeof(p), "%s/big.xml", g_ours);
+    put(p, x);
+    free(x);
+    g_out[0] = 0;
+    up_load();
+    CHECK(up_n == UP_MAX && up_dropped == 5, "a full list: %d kept, %d left out (%d, 5 expected)", up_n, up_dropped,
+          UP_MAX);
+    CHECK(strstr(g_out, "never applied") && strstr(g_out, "from ps5-fg-patches"), "ours full: never applied, our folder");
+    /* the same entries in a second file: each left out once */
+    snprintf(p, sizeof(p), "%s/big2.xml", g_ours);
+    {
+        char q[400];
+        snprintf(q, sizeof(q), "%s/big.xml", g_ours);
+        FILE *a = fopen(q, "rb"), *b = fopen(p, "wb");
+        int c;
+        while (a && b && (c = fgetc(a)) != EOF)
+            fputc(c, b);
+        if (a)
+            fclose(a);
+        if (b)
+            fclose(b);
+    }
+    up_load();
+    CHECK(up_n == UP_MAX && up_dropped == 5, "two files with the same entries: %d left out (5 expected)", up_dropped);
+    /* the PS Patch System's file is what overflows: its switched-on entries are still written, and no folder advice */
+    snprintf(p, sizeof(p), "%s/big.xml", g_ours);
+    rename(p, g_psp);
+    snprintf(p, sizeof(p), "%s/big2.xml", g_ours);
+    remove(p);
+    g_out[0] = 0;
+    up_load();
+    CHECK(up_dropped == 5 && up_dropped_psp == 5, "the PS Patch System's file full: %d / %d left out", up_dropped,
+          up_dropped_psp);
+    CHECK(strstr(g_out, "still written by it") && strstr(g_out, "alone fills it") && !strstr(g_out, "never applied"),
+          "the PS Patch System's file full: told so");
+    char cmd[400];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
+    if (system(cmd) != 0)
+        printf("note: could not remove %s\n", g_dir);
+}
+
 int main(int argc, char **argv) {
     const char *repo_xml = argc > 1 ? argv[1] : "patches/PPSA38500.xml";
     test_repo_xml(repo_xml);
     test_edges();
     test_apply(repo_xml);
     test_psp_ranges();
+    test_full();
     printf("%s (%d failure%s)\n", g_fail ? "FAIL" : "PASS", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }

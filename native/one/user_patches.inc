@@ -35,7 +35,7 @@
 #endif
 #define UP_MAX_FILES 16
 #define UP_MAX_BYTES (1u << 20) /* one file */
-#define UP_MAX 64               /* entries kept */
+#define UP_MAX 96               /* entries kept (64 until 2026-12-08: VIVR's own XML alone has 52 entries) */
 #define UP_MAX_RANGES 512       /* lines of the player's entries written at one launch */
 
 /* UP_PSP: switched on in the PS Patch System (its own switches file): it writes the entry, this payload does not */
@@ -52,6 +52,10 @@ static struct {
     size_t len;
 } up_files[UP_MAX_FILES];
 static int up_nfiles, up_n, up_want;
+static int up_dropped;     /* entries left out at this launch: the list was full (UP_MAX) */
+static int up_dropped_psp; /* of those, the PS Patch System's file's (it alone fills the list: it is read first) */
+static uint32_t up_dropped_ids[256]; /* their ids: one entry in two files is counted once */
+static int up_ndropped_ids;
 static struct up_ent up_ents[UP_MAX];
 
 /* frame generation's own sites in the game (VA): an XML line may not change them */
@@ -305,8 +309,32 @@ static void up_load_file(const char *path, const char *shown) {
         up_n++;
         listed++;
     }
+    int left = 0; /* the list is full: this file's other entries (not those already listed from another file) */
+    if (up_n >= UP_MAX) {
+        static struct xp_entry rest;
+        while (xp_next_entry(b, got, &pos, &rest)) {
+            int seen = 0;
+            for (int k = 0; k < up_n && !seen; k++)
+                seen = up_ents[k].e.id == rest.id;
+            for (int k = 0; k < up_ndropped_ids && !seen; k++)
+                seen = up_dropped_ids[k] == rest.id;
+            if (seen)
+                continue;
+            left++;
+            if (up_ndropped_ids < (int)(sizeof(up_dropped_ids) / sizeof(up_dropped_ids[0])))
+                up_dropped_ids[up_ndropped_ids++] = rest.id;
+        }
+        up_dropped += left;
+        if (is_psp)
+            up_dropped_psp += left;
+    }
+    char full[200] = "";
+    if (left)
+        snprintf(full, sizeof(full), " - THE LIST IS FULL (%d entries): %d more left out, not shown in the menu%s",
+                 UP_MAX, left,
+                 is_psp ? " (those switched on in the PS Patch System are still written by it)" : " and never applied");
     out("your patches: %s: %d entr%s%s%s\n", shown, listed, listed == 1 ? "y" : "ies",
-        dup ? " (some also in another file, listed once)" : "", up_n >= UP_MAX ? " (the list is full)" : "");
+        dup ? " (some also in another file, listed once)" : "", full);
 }
 
 static int up_cmp(const void *a, const void *b) {
@@ -316,7 +344,7 @@ static int up_cmp(const void *a, const void *b) {
 static void up_load(void) {
     for (int f = 0; f < up_nfiles; f++)
         free(up_files[f].buf);
-    up_nfiles = up_n = up_want = 0;
+    up_nfiles = up_n = up_want = up_dropped = up_dropped_psp = up_ndropped_ids = 0;
     up_load_file(UP_PSP_XML, "xml_prospero/" TITLE_ID ".xml");
     static char names[UP_MAX_FILES][64];
     int nn = 0;
@@ -346,6 +374,18 @@ static void up_load(void) {
         out("your patches: %d entr%s in %d file(s), %d switched on here, %d on in the PS Patch System (it writes "
             "those)\n",
             up_n, up_n == 1 ? "y" : "ies", up_nfiles, up_want, psp);
+    }
+    if (up_dropped) {
+        /* ps5-mvfg issue #228: a file past the cap stopped applying with only a log line to say so */
+        char msg[200];
+        snprintf(msg, sizeof(msg), "VIVR: %d XML patch entries left out - the list holds %d.\n%s", up_dropped, UP_MAX,
+                 up_dropped_psp ? "The PS Patch System's " TITLE_ID ".xml alone fills it (it still writes its own "
+                                  "entries)."
+                                : "Remove .xml files you don't use from ps5-fg-patches.");
+        out("your patches: %s\n", msg);
+#ifndef UP_HOST_TEST
+        notify(msg);
+#endif
     }
 }
 
@@ -429,9 +469,10 @@ static int up_wants_site(uint32_t addr, uint32_t len) {
     return 0;
 }
 
-/* the lines of the entries written at this launch (applied, or already in place), as VA ranges: frame generation's
- * code keeps clear of them, zeros in their data included (cave.inc, v0.6). Returns how many were filled. */
-static int up_written_ranges(uint32_t *va, uint32_t *len, int cap) {
+/* the lines of the entries written at this launch (applied, or already in place) that touch [lo, hi), as VA ranges:
+ * frame generation's code keeps clear of them, zeros in their data included (cave.inc, v0.6: the code padding; lines
+ * elsewhere would only use up its list). Returns how many were filled. */
+static int up_written_ranges(uint32_t lo, uint32_t hi, uint32_t *va, uint32_t *len, int cap) {
     static struct xp_line l;
     int m = 0;
     for (int k = 0; k < up_n && m < cap; k++) {
@@ -441,7 +482,7 @@ static int up_written_ranges(uint32_t *va, uint32_t *len, int cap) {
         size_t pos = u->e.body;
         char lwhy[XP_WHY_MAX];
         while (m < cap && xp_entry_line(&u->e, up_files[u->file].buf, &pos, &l, lwhy, sizeof(lwhy)) == XP_LINE_OK)
-            if (l.addr >= GP_BASE) {
+            if (l.addr >= GP_BASE && l.addr - GP_BASE < hi && l.addr - GP_BASE + l.len > lo) {
                 va[m] = l.addr - GP_BASE;
                 len[m] = l.len;
                 m++;

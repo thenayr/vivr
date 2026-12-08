@@ -220,7 +220,7 @@ front of you as a panel with a green **VR** mark. Most rows apply at once; graph
 | **VR eyes** | Foveation (OFF, 5° – 20°), Foveation type (EYE TRACKED / STATIONARY), Gaze ring, Gaze height |
 | **VR aim** | Aim follows head (OFF / AIM / GUN / SMOOTH), Aim in 3rd person, Aim zoom, Aim field of view, Aiming eye, Aim pull-back, Phone distance, Scope view |
 | **VR settings** | What this launch was, First person, Prone, Bike eye height, Car eye height, Clear picture (no vignette, dark edges, depth of field, motion blur), Exposure (fast eye adaptation), Heat haze |
-| **VR graphics** | Preset, Upscaler, Render resolution, Pro settings (Pro graphics tier, RT sun shadows, RT detail), Draw distance, Volumetrics, GPU headroom, Reset to defaults |
+| **VR graphics** | Preset, Upscaler, Render resolution, Pro settings (Pro graphics tier, RT sun shadows, RT detail, GI, Shadows), Draw distance, Volumetrics, GPU headroom, Reset to defaults |
 | **Peripherals** | Wheel rumble, Wheel spring, Wheel dead zone, Force push to start, Windows (unstable) |
 | **Spawn vehicles** | Fly like Superman (OFF / ON / NO CLIP), Helicopters, Planes, Cars, Motorcycles |
 

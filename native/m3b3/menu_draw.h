@@ -134,6 +134,10 @@ enum
     IT_VRPROTIER, /* Pro settings: the game's Pro preset, /data/vivr/ps5-fg-vr-pro-tier (native/one/patches.inc gp_vr_pro) */
     IT_VRRTSUN,   /* ray-traced sun shadows OFF / LOW / PRO: /data/vivr/ps5-fg-vr-rt-sun "1" / "2" */
     IT_VRBVH,     /* BVH quality LOW / BASE / PRO (0 / 2 / 3): /data/vivr/ps5-fg-vr-bvh (none = 0) */
+    IT_VRGI,      /* GI BASE / PRO (Medium / High): /data/vivr/ps5-fg-vr-gi "1" / "2" (none = the Pro tier's own) */
+    IT_VRALPHA,   /* Shadows BASE / PRO: /data/vivr/ps5-fg-vr-alpha "1" / "2" (none = the Pro tier's own); PRO on the PS5
+                   * preset is shadow alpha High + the softest filter + a 4096 sun map (not with RT sun PRO's 1536;
+                   * patches.inc gp_vr_pro_want); under the tier PRO is the tier's own */
     IT_VRGRESET,  /* VR graphics: Reset to defaults (menu.inc mvr_graphics_reset) */
     IT_VRPVOL,    /* volumetrics AUTO / NORMAL / LOW: the VR set's vol-low, out of GPU headroom (menu.inc VRP_GROUPS) */
     IT_DISC1,     /* the disclaimer page (13): shown at the menu's first opening until accepted (menu.inc) */
@@ -374,6 +378,10 @@ static const md_item MD_IT[IT_COUNT] = {
      "Ray-traced sun shadows. GPU time in busy places: LOW\nabout 3 ms a frame, PRO (the Pro's) 10.", false, true},
     {"▦", "RT detail", 3, {"LOW", "BASE", "PRO", "OTHER"},
      "The ray-tracing geometry's detail (BVH): LOW is the\nleast GPU time, PRO the Pro's.", false, true},
+    {"☀", "GI", 2, {"BASE", "PRO"},
+     "Global illumination: BASE is the PS5's (Medium), PRO\nthe Pro's (High), light bounced further.", false, true},
+    {"☀", "Shadows", 2, {"BASE", "PRO"},
+     "BASE the PS5's. PRO: foliage shadows High, softest\nfilter, sun map 4096 (not with Pro tier / RT sun PRO).", false, true},
     {"↻", "Reset to defaults", 0, {},
      "Cross: back to BALANCED (PSSR 45%, no Pro settings),\nfull draw distance, volumetrics and headroom AUTO."},
     {"▦", "Volumetrics", 3, {"AUTO", "NORMAL", "LOW"},
@@ -594,7 +602,7 @@ static void md_build_pages(const md_state &s)
     vgfx[nvg++] = IT_VRPVOL;
     vgfx[nvg++] = IT_VRPHEAD;
     vgfx[nvg++] = IT_VRGRESET;
-    static const int PROSET[] = {IT_VRPROTIER, IT_VRRTSUN, IT_VRBVH};
+    static const int PROSET[] = {IT_VRPROTIER, IT_VRRTSUN, IT_VRBVH, IT_VRGI, IT_VRALPHA};
     /* Headset refresh (90 Hz; its switch still works) is on no page, and the VR switch only on game patches without
      * the headset: in it, OFF would also make the next launch flat */
     md_page_set(1, tuning, n, s);

@@ -131,7 +131,9 @@ been tested on one console.
   from the render size.
 - **PS5 Pro settings** *(PS5 Pro, with PSSR).* The PS5 Pro's own graphics tier (global illumination, ray-traced local
   shadows and more), ray-traced sun shadows (OFF / LOW ≈ 3 ms a frame / PRO ≈ 10 ms), and ray-tracing geometry
-  detail (RT detail LOW / BASE / PRO, the BVH quality 0 / 2 / 3) — all on the base preset, one at a time *(the
+  detail (RT detail LOW / BASE / PRO, the BVH quality 0 / 2 / 3), global illumination and shadows (GI, Shadows
+  BASE / PRO: the PS5's Medium, the Pro's High; Shadows PRO also a 4096 sun shadow map and the softest shadow filter,
+  as ps5-mvfg #228) — all on the base preset, one at a time *(the
   Pro-settings patch combinations are untested on the console)* (menu: VR graphics > Pro settings).
 - **PS5 Pro look** *(PS5 Pro).* Ray-traced sun shadows on the TV's base preset *(experimental)* (menu: Game patches >
   Graphics > PS5 Pro look).

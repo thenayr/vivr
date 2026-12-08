@@ -184,18 +184,58 @@ def rt_sun_tier(t):
 rt_sun = rt_sun_tier(1)
 # the VR graphics page's Pro settings (native/one/patches.inc gp_vr_pro), on the PS5 preset or under the Pro's own
 # (the Pro graphics tier row): no source sets the Pro's fields apart - one tier read (0x3ce6abd, a ps5_preset site)
-# picks all nine together - so each is set at its readers, as rt_sun (RE 2026-12-05). The sun shadow map quality
-# (settings +0xc64, read once by the settings apply 0x4373560; table 1536 / 1280 / 2048 / 4096 at quality 0..3): the
-# Pro's 0 goes with its ray-traced sun, the base preset's 2 without it. BVH quality (+0xcbc, the same funnel into
-# 0xad19914): the Pro's 3, the base preset's 2.
-def sun_map(q):
+# picks all nine together - so each is set at its readers, as rt_sun (RE 2026-12-05). BVH quality (+0xcbc, the same
+# funnel into 0xad19914): the Pro's 3, the base preset's 2.
+# The sun shadow map quality (settings +0xc64; 1536 / 1280 / 2048 / 4096 at quality 0..3): the Pro's 0 goes with its
+# ray-traced sun, the base preset's 2 without it. It has two readers. The settings apply's (0x4374417) only turns it
+# into the shadow filter's texel size (1 / size, table 0x9eafca0); the map's own size is picked by the shadow
+# renderer from the graphics sub-block (settings +0xc18) at +0x4c (0x332db2e, a jump table to 0x600 / 0x500 / 0x800 /
+# 0x1000). Patching the first alone (until 2026-12-08) left the map as it was and the filter scaled for another size
+# (ps5-mvfg issue #228, eboot read 2026-12-08). So the value is written into the settings block where the settings
+# apply takes it, and both readers see it.
+# THE SETTINGS HOOKS (settings_hook): three instructions in a row of the settings apply, where rbx is the settings block
+# (0x4373dba, the lea r12,[rbx+0xc18] VI-Patch issue #42 found holds where single loads don't; the instruction before
+# and the one after), each the hook of one setting: a jmp to code in the padding that writes the setting's value into
+# the block (mov dword [rbx+off], imm32), runs the instruction it replaced and jumps back. Every setting has its own
+# site and code, so any combination goes in; two values of one setting: the second is skipped (the loader).
+# No data reads: the game's code pages are execute-only, and the first try (2026-12-08), which read its values from
+# the padding, crashed the game when the settings were applied (TODO.md: c110 the same). Ps5-mvfg issue #228 ran plain
+# movs at 0x4373dba (GI, shadow alpha, sun map, soft filter) on a PS5 Pro across several launches.
+SETTINGS_SITES = {  # setting: (its site, the instruction there, its code in the padding)
+    0xc6c: (0x04373db4, "8b83100e0000", 0x093694c0),    # GI: mov eax,[rbx+0xe10]
+    0xc64: (0x04373dba, "4c8da3180c0000", 0x093694e0),  # the sun shadow map: lea r12,[rbx+0xc18]
+    0xd60: (0x04373dc1, "3905bd7c840a", 0x09369500),    # shadow alpha: cmp [rip+0xa847cbd],eax (0xebbba84)
+    # the soft-shadow filter (+0xd70; 0..3 = filter 2 / 7 / 11 / 12, issue #42): the next instruction on the apply's
+    # path that no branch skips (0x4373dc7's jne skips 0x4373dc9), after its calls; the mov leaves xmm0 alone
+    0xd70: (0x04373dfb, "c5fa11852cf9ffff", 0x09369520)}  # vmovss [rbp-0x6d4],xmm0
+def settings_hook(off, value):
     import struct as _s
-    return (0x04374417, "8b83640c0000", "b8" + _s.pack("<I", q).hex() + "90")
+    site, ins, at = SETTINGS_SITES[off]
+    n = len(ins) // 2
+    moved = ins
+    if ins.startswith("3905"):  # rip-relative: the same target from the padding
+        target = site + n + _s.unpack("<i", bytes.fromhex(ins[4:12]))[0]
+        moved = "3905" + _s.pack("<i", target - (at + 10 + n)).hex()
+    code = "c783" + _s.pack("<I", off).hex() + _s.pack("<I", value).hex() + moved
+    code += "e9" + _s.pack("<i", site + n - (at + len(code) // 2 + 5)).hex()
+    return [(at, "00" * (len(code) // 2), code),
+            (site, ins, "e9" + _s.pack("<i", at - (site + 5)).hex() + "90" * (n - 5))]
+def sun_map(q):
+    return settings_hook(0xc64, q)
 def bvh(q):
     import struct as _s
     return [(0x0437444f, "8b83bc0c0000", "b8" + _s.pack("<I", q).hex() + "90")]
-rt_sun_pro = rt_sun_tier(2) + [sun_map(0)]
-rt_sun_none = rt_sun_tier(0) + [sun_map(2)]
+rt_sun_pro = rt_sun_tier(2) + sun_map(0)
+rt_sun_none = rt_sun_tier(0) + sun_map(2)
+# GI and shadow alpha: the PS5 preset's Medium (1) against the Pro's High (2); their rows on the VR graphics page
+# (gi-pro / alpha-pro on the PS5 preset, gi-base / alpha-base under the Pro tier). Issue #228: the GI setter
+# (0x4648f00) clamps to 0..3 and picks a 0x100-byte row of a table at 0xa1ca910; Medium and High differ in five floats.
+gi_pro, gi_base = settings_hook(0xc6c, 2), settings_hook(0xc6c, 1)
+alpha_pro, alpha_base = settings_hook(0xd60, 2), settings_hook(0xd60, 1)
+# the rest of issue #228's bundle, with alpha_pro the VR Shadows row's PRO on the PS5 preset: the sun shadow map at 4096
+# (quality 3; the PS5 preset's 2048, the Pro's 1536 beside its ray-traced sun) and the softest filter (12). The map
+# stays out with RT sun shadows PRO (rt_sun_pro sets the Pro's 1536 at the same hook).
+sun_map_4096, soft_pro = sun_map(3), settings_hook(0xd70, 3)
 # first person on foot, R3 + D-pad right toggles it: the view-mode controller's camera function (0x4bbe045) jumps to a
 # check of the pad's R3 + right press in the padding. ZiZc3's "First person" (VI-Patch), bytes as published. With VR on
 # the payload applies it by itself, and vr.inc vr_fp_tick presses it once (start in first person).
@@ -266,15 +306,18 @@ blink_off = [(0x016fc140, "554889e54157", "e9bbddc60790"),
 # low_volumetric (ps5-fpsunlocker-gta6, GPL-3.0): sites and bytes as published.
 volumetrics_low = [(0x043741b9, "8b83a80d0000", "31c090909090"),
                    (0x043741c5, "8b83a40d0000", "31c090909090")]
-# ray-traced dynamic and LOD-light shadows off, the fast soft-shadow filter. nayr, from HSgod's low_shadows level 3
-# without its smaller sun map (GPL-3.0).
+# ray-traced dynamic and LOD-light shadows off. nayr, from HSgod's low_shadows level 3 without its smaller sun map
+# (GPL-3.0). Its third line, the fast soft-shadow filter (level 2's: the settings apply's read of +0xd70 -> 0, filter
+# 2 instead of 11 / 12), is soft_fast since 2026-12-08: the loader puts it in with rtshadows-off, and leaves it out
+# when the VR Shadows row's PRO writes the Pro filter (soft_pro) - the same site would skip one of them.
 rt_shadows_off = [(0x045bc678, "8a884d050000", "b10090909090"),
-                  (0x0332e07d, "8a8b3c010000", "b10090909090"),
-                  (0x04374350, "8b8068050000", "31c090909090")]
+                  (0x0332e07d, "8a8b3c010000", "b10090909090")]
+soft_fast = [(0x04374350, "8b8068050000", "31c090909090")]
 # the ray-tracing geometry tree at its lowest quality. nayr, from HSgod's low_bvh (GPL-3.0).
 bvh_low = [(0x0437444f, "8b83bc0c0000", "31c090909090")]
-# directional shadow maps 1280 (tier 1, instead of 2048 / 4096). HSgod's low_shadows=1 (GPL-3.0).
-shadows_1280 = [(0x04374417, "8b83640c0000", "b80100000090")]
+# directional shadow maps 1280 (tier 1, instead of 2048 / 4096). HSgod's low_shadows=1 (GPL-3.0) picked the tier; set
+# through sun_map's settings hook since 2026-12-08 (its line at 0x4374417 changed only the filter's texel size).
+shadows_1280 = sun_map(1)
 # reflection map 128 instead of 256. HSgod's low_reflections (GPL-3.0).
 reflections_half = [(0x04373f11, "83bb880c000000", "39c09090909090")]
 variants = [
@@ -291,10 +334,16 @@ variants = [
   ("Draw distance 75%", "LOD scale 0.75: less CPU and GPU time, things further away switch to simpler models sooner. Enable only one draw distance patch.", "HSgod", lod(0.75)),
   ("Draw distance 50%", "LOD scale 0.50: less CPU and GPU time, visible pop-in. Enable only one draw distance patch.", "HSgod", lod(0.50)),
   ("Ray-traced sun shadows (PS5 Pro look)", "PS5 Pro: ray-traced shadows from the sun (the Pro preset's, one tier lower) on the base preset - sharper, accurate shadows. Costs GPU time in busy places. Experimental.", "ps5-vi-vr", rt_sun),
-  ("VR Pro: ray-traced sun shadows, Pro tier", "PS5 Pro, the VR graphics page's RT sun shadows PRO on the PS5 preset: the sun's ray-traced shadows at the Pro preset's tier 2, with its smaller sun shadow map (1536). ~10 ms of GPU time a frame in busy places. Applied by the payload at a VR launch.", "ps5-vi-vr", rt_sun_pro),
-  ("VR Pro: no ray-traced sun shadows", "PS5 Pro, the VR graphics page's RT sun shadows OFF under the Pro graphics tier: no ray-traced sun shadows, the base preset's sun shadow map (2048). Applied by the payload at a VR launch.", "ps5-vi-vr", rt_sun_none),
+  ("VR Pro: ray-traced sun shadows, Pro tier", "PS5 Pro, the VR graphics page's RT sun shadows PRO on the PS5 preset: the sun's ray-traced shadows at the Pro preset's tier 2, with its smaller sun shadow map (1536, set in the settings block: code at 0x093694e0). ~10 ms of GPU time a frame in busy places. Applied by the payload at a VR launch.", "ps5-vi-vr", rt_sun_pro),
+  ("VR Pro: no ray-traced sun shadows", "PS5 Pro, the VR graphics page's RT sun shadows OFF under the Pro graphics tier: no ray-traced sun shadows, the base preset's sun shadow map (2048, set in the settings block: code at 0x093694e0). Applied by the payload at a VR launch.", "ps5-vi-vr", rt_sun_none),
   ("VR Pro: BVH quality 3", "PS5 Pro, the VR graphics page's RT detail PRO on the PS5 preset: the ray-tracing geometry at the Pro preset's quality 3. Applied by the payload at a VR launch.", "ps5-vi-vr", bvh(3)),
   ("VR Pro: BVH quality 2", "PS5 Pro, the VR graphics page's RT detail BASE under the Pro graphics tier: the ray-tracing geometry at the base preset's quality 2. Applied by the payload at a VR launch.", "ps5-vi-vr", bvh(2)),
+  ("VR Pro: GI High", "PS5 Pro, the VR graphics page's GI PRO on the PS5 preset: global illumination at the Pro's High (the PS5 preset's is Medium), set in the settings block (code at 0x093694c0). Applied by the payload at a VR launch.", "ps5-vi-vr, esp1esp1 (settings hook: VI-Patch #42)", gi_pro),
+  ("VR Pro: GI Medium", "PS5 Pro, the VR graphics page's GI BASE under the Pro graphics tier: global illumination at the PS5 preset's Medium, set in the settings block (code at 0x093694c0). Applied by the payload at a VR launch.", "ps5-vi-vr, esp1esp1 (settings hook: VI-Patch #42)", gi_base),
+  ("VR Pro: shadow alpha High", "PS5 Pro, the VR graphics page's Shadow alpha PRO on the PS5 preset: shadows of alpha-tested surfaces (foliage, fences) at the Pro's High (the PS5 preset's is Medium), set in the settings block (code at 0x09369500). Applied by the payload at a VR launch.", "ps5-vi-vr, esp1esp1 (settings hook: VI-Patch #42)", alpha_pro),
+  ("VR Pro: shadow alpha Medium", "PS5 Pro, the VR graphics page's Shadow alpha BASE under the Pro graphics tier: shadows of alpha-tested surfaces at the PS5 preset's Medium, set in the settings block (code at 0x09369500). Applied by the payload at a VR launch.", "ps5-vi-vr, esp1esp1 (settings hook: VI-Patch #42)", alpha_base),
+  ("VR Pro: sun shadow map 4096", "PS5 Pro, the VR graphics page's Shadows PRO on the PS5 preset (without RT sun shadows PRO): the sun shadow map at 4096 (the PS5 preset's is 2048), set in the settings block (code at 0x093694e0). Applied by the payload at a VR launch. ps5-mvfg #228.", "ps5-vi-vr, esp1esp1 (settings hook: VI-Patch #42)", sun_map_4096),
+  ("VR Pro: soft shadow filter 12", "PS5 Pro, the VR graphics page's Shadows PRO on the PS5 preset: the softest shadow filter (12; the PS5 preset's 11, No RT shadows' 2), set in the settings block (code at 0x09369520). Applied by the payload at a VR launch. ps5-mvfg #228.", "ps5-vi-vr, esp1esp1 (settings hook: VI-Patch #42)", soft_pro),
   ("First person (R3 + D-pad right)", "Press R3 + D-pad Right to switch between first and third person on foot. On by itself with VR.", "ZiZc3", first_person),
   ("First person FOV (VR 70)", "First person 70 degrees tall on foot (54 as shipped), at least 74.3 in a vehicle, no aim zoom (the VR menu's Aim zoom brings it back); with VR, aiming down the sights at the VR menu's Aim field of view and scopes (under 15 degrees) left as the game has them: the headset shows the game at true size. On by itself with VR.", "nayr (VI-Patch)", fov_vr70),
   ("Render 1368p", "Renders at 2432x1368 instead of 1440p: between 1296p and 1440p. Enable only one render resolution patch.", "nayr (ZiZc3 / HSgod's 1080p patch)", render(1368.0 / 2160.0)),
@@ -312,9 +361,10 @@ variants = [
   ("No motion blur (full)", "Removes motion blur completely (the setting and Motion blur off only lower it). On by itself at a VR launch.", "ZiZc3", motion_blur_full_off),
   ("No camera-cut blink", "Taking the phone out (and other first-person camera cuts) no longer plays GTA's black wipe and blur transition: the game's 400 ms post effect for them is never started. On by itself at a VR launch.", "nayr", blink_off),
   ("Low volumetrics", "Volumetric fog, clouds and light shafts at their lowest quality: GPU headroom. On by itself at a VR launch.", "nayr (HSgod's low_volumetric)", volumetrics_low),
-  ("No RT shadows", "No ray-traced shadows from cars, people and lamps, the fast soft-shadow filter: GPU headroom. On by itself at a VR launch.", "nayr (HSgod's low_shadows)", rt_shadows_off),
+  ("No RT shadows", "No ray-traced shadows from cars, people and lamps: GPU headroom. Comes with the fast soft-shadow filter (below). On by itself at a VR launch.", "nayr (HSgod's low_shadows)", rt_shadows_off),
+  ("Fast soft-shadow filter", "The cheapest shadow filter (2 instead of 11 / 12): harder shadow edges, GPU headroom. Goes in with No RT shadows, except under the VR Shadows row's PRO.", "nayr (HSgod's low_shadows)", soft_fast),
   ("Low BVH", "The ray-tracing geometry at its lowest quality: less ray-tracing work. On by itself at a VR launch.", "nayr (HSgod's low_bvh)", bvh_low),
-  ("Shadow maps 1280", "Sun shadow maps 1280 instead of 2048 / 4096: GPU headroom. On by itself at a VR launch.", "HSgod", shadows_1280),
+  ("Shadow maps 1280", "Sun shadow maps 1280 instead of 2048 / 4096, set in the settings block (code at 0x093694e0): GPU headroom. On by itself at a VR launch.", "HSgod, esp1esp1 (settings hook: VI-Patch #42)", shadows_1280),
   ("Reflections half size", "Reflection map 128 instead of 256: GPU headroom. On by itself at a VR launch.", "HSgod", reflections_half),
   ("PSSR 35 % (PSSR kept)", "PS5 Pro with PSSR kept: PSSR renders 1344x756 and upscales to 4K. Applied by the VR resolution PSSR 35 % (with PSSR kept for that launch). Enable only one PSSR scale.", "NBT, Criminal, HSgod, ZiZc3, EizoVoid, leomars32012-cyber", pssr_35),
   ("PSSR 40 % (PSSR kept)", "PS5 Pro with PSSR kept: PSSR renders 1536x864 and upscales to 4K. Applied by the VR resolution PSSR 40 %. Enable only one PSSR scale.", "nayr (upstream #164's PSSR 35 %)", pssr_scale(0.40)),
@@ -356,14 +406,16 @@ if len(sys.argv) > 3:
            "Skip intro": "skipintro", "Close game fix": "closefix", "PSSR off, Pro": "pro-mode",
            "Draw distance 75": "lod-75", "Draw distance 50": "lod-50", "Ray-traced sun": "rt-sun",
            "VR Pro: ray": "rt-sun-pro", "VR Pro: no ray": "rt-sun-off", "VR Pro: BVH quality 3": "bvh-pro",
-           "VR Pro: BVH quality 2": "bvh-base",
+           "VR Pro: BVH quality 2": "bvh-base", "VR Pro: GI High": "gi-pro", "VR Pro: GI Medium": "gi-base",
+           "VR Pro: shadow alpha High": "alpha-pro", "VR Pro: shadow alpha Medium": "alpha-base",
+           "VR Pro: sun shadow map 4096": "sunmap-4096", "VR Pro: soft shadow filter 12": "soft-pro",
            "First person (": "fp-toggle", "First person FOV": "fp-fov-vr",
            "Render 1368": "res-1368", "Render 1344": "res-1344",
            "Render 1296": "res-1296", "Render 1116": "res-1116", "Render 1080": "res-1080", "Render 720": "res-720",
            "No vignette": "vignette-off", "No dark edges": "darkedges-off", "No depth of field": "dof-off",
            "Fast exposure": "exposure-fast", "No stealth exposure": "stealth-expo-off", "Prone": "prone", "No motion blur (full)": "noblur-full",
            "No camera-cut blink": "blink-off",
-           "Low volumetrics": "vol-low", "No RT shadows": "rtshadows-off", "Low BVH": "bvh-low",
+           "Low volumetrics": "vol-low", "No RT shadows": "rtshadows-off", "Fast soft-shadow filter": "soft-fast", "Low BVH": "bvh-low",
            "Shadow maps 1280": "shadows-1280", "Reflections half": "reflections-half",
            "PSSR 35 %": "pssr-35", "PSSR 40 %": "pssr-40", "PSSR 45 %": "pssr-45", "PSSR 52 %": "pssr-52", "PSSR 60 %": "pssr-60",
            "PSSR jitter 128": "pssr-jitter", "PSSR texture bias": "pssr-lodbias",

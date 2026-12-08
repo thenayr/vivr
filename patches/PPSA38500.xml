@@ -102,7 +102,7 @@
       <Line Type="bytes" Address="0x04639630" Value="b8010000006690" />
     </PatchList>
   </Metadata>
-  <Metadata Title="the game" Name="VR Pro: ray-traced sun shadows, Pro tier" Note="PS5 Pro, the VR graphics page's RT sun shadows PRO on the PS5 preset: the sun's ray-traced shadows at the Pro preset's tier 2, with its smaller sun shadow map (1536). ~10 ms of GPU time a frame in busy places. Applied by the payload at a VR launch." Author="ps5-vi-vr" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+  <Metadata Title="the game" Name="VR Pro: ray-traced sun shadows, Pro tier" Note="PS5 Pro, the VR graphics page's RT sun shadows PRO on the PS5 preset: the sun's ray-traced shadows at the Pro preset's tier 2, with its smaller sun shadow map (1536, set in the settings block: code at 0x093694e0). ~10 ms of GPU time a frame in busy places. Applied by the payload at a VR launch." Author="ps5-vi-vr" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
     <PatchList>
       <Line Type="bytes" Address="0x0332dc61" Value="41be0200000090" />
       <Line Type="bytes" Address="0x0332e066" Value="4885e40f1f4000" />
@@ -110,10 +110,11 @@
       <Line Type="bytes" Address="0x0332f0bb" Value="be0200000090" />
       <Line Type="bytes" Address="0x0332fae2" Value="41b90200000090" />
       <Line Type="bytes" Address="0x04639630" Value="b8020000006690" />
-      <Line Type="bytes" Address="0x04374417" Value="b80000000090" />
+      <Line Type="bytes" Address="0x093694e0" Value="c783640c0000000000004c8da3180c0000e9cba800fb" />
+      <Line Type="bytes" Address="0x04373dba" Value="e92157ff049090" />
     </PatchList>
   </Metadata>
-  <Metadata Title="the game" Name="VR Pro: no ray-traced sun shadows" Note="PS5 Pro, the VR graphics page's RT sun shadows OFF under the Pro graphics tier: no ray-traced sun shadows, the base preset's sun shadow map (2048). Applied by the payload at a VR launch." Author="ps5-vi-vr" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+  <Metadata Title="the game" Name="VR Pro: no ray-traced sun shadows" Note="PS5 Pro, the VR graphics page's RT sun shadows OFF under the Pro graphics tier: no ray-traced sun shadows, the base preset's sun shadow map (2048, set in the settings block: code at 0x093694e0). Applied by the payload at a VR launch." Author="ps5-vi-vr" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
     <PatchList>
       <Line Type="bytes" Address="0x0332dc61" Value="41be0000000090" />
       <Line Type="bytes" Address="0x0332e066" Value="4839e40f1f4000" />
@@ -121,7 +122,8 @@
       <Line Type="bytes" Address="0x0332f0bb" Value="be0000000090" />
       <Line Type="bytes" Address="0x0332fae2" Value="41b90000000090" />
       <Line Type="bytes" Address="0x04639630" Value="b8000000006690" />
-      <Line Type="bytes" Address="0x04374417" Value="b80200000090" />
+      <Line Type="bytes" Address="0x093694e0" Value="c783640c0000020000004c8da3180c0000e9cba800fb" />
+      <Line Type="bytes" Address="0x04373dba" Value="e92157ff049090" />
     </PatchList>
   </Metadata>
   <Metadata Title="the game" Name="VR Pro: BVH quality 3" Note="PS5 Pro, the VR graphics page's RT detail PRO on the PS5 preset: the ray-tracing geometry at the Pro preset's quality 3. Applied by the payload at a VR launch." Author="ps5-vi-vr" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
@@ -132,6 +134,42 @@
   <Metadata Title="the game" Name="VR Pro: BVH quality 2" Note="PS5 Pro, the VR graphics page's RT detail BASE under the Pro graphics tier: the ray-tracing geometry at the base preset's quality 2. Applied by the payload at a VR launch." Author="ps5-vi-vr" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
     <PatchList>
       <Line Type="bytes" Address="0x0437444f" Value="b80200000090" />
+    </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="VR Pro: GI High" Note="PS5 Pro, the VR graphics page's GI PRO on the PS5 preset: global illumination at the Pro's High (the PS5 preset's is Medium), set in the settings block (code at 0x093694c0). Applied by the payload at a VR launch." Author="ps5-vi-vr, esp1esp1 (settings hook: VI-Patch #42)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x093694c0" Value="c7836c0c0000020000008b83100e0000e9e5a800fb" />
+      <Line Type="bytes" Address="0x04373db4" Value="e90757ff0490" />
+    </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="VR Pro: GI Medium" Note="PS5 Pro, the VR graphics page's GI BASE under the Pro graphics tier: global illumination at the PS5 preset's Medium, set in the settings block (code at 0x093694c0). Applied by the payload at a VR launch." Author="ps5-vi-vr, esp1esp1 (settings hook: VI-Patch #42)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x093694c0" Value="c7836c0c0000010000008b83100e0000e9e5a800fb" />
+      <Line Type="bytes" Address="0x04373db4" Value="e90757ff0490" />
+    </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="VR Pro: shadow alpha High" Note="PS5 Pro, the VR graphics page's Shadow alpha PRO on the PS5 preset: shadows of alpha-tested surfaces (foliage, fences) at the Pro's High (the PS5 preset's is Medium), set in the settings block (code at 0x09369500). Applied by the payload at a VR launch." Author="ps5-vi-vr, esp1esp1 (settings hook: VI-Patch #42)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x09369500" Value="c783600d000002000000390574258505e9b2a800fb" />
+      <Line Type="bytes" Address="0x04373dc1" Value="e93a57ff0490" />
+    </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="VR Pro: shadow alpha Medium" Note="PS5 Pro, the VR graphics page's Shadow alpha BASE under the Pro graphics tier: shadows of alpha-tested surfaces at the PS5 preset's Medium, set in the settings block (code at 0x09369500). Applied by the payload at a VR launch." Author="ps5-vi-vr, esp1esp1 (settings hook: VI-Patch #42)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x09369500" Value="c783600d000001000000390574258505e9b2a800fb" />
+      <Line Type="bytes" Address="0x04373dc1" Value="e93a57ff0490" />
+    </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="VR Pro: sun shadow map 4096" Note="PS5 Pro, the VR graphics page's Shadows PRO on the PS5 preset (without RT sun shadows PRO): the sun shadow map at 4096 (the PS5 preset's is 2048), set in the settings block (code at 0x093694e0). Applied by the payload at a VR launch. ps5-mvfg #228." Author="ps5-vi-vr, esp1esp1 (settings hook: VI-Patch #42)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x093694e0" Value="c783640c0000030000004c8da3180c0000e9cba800fb" />
+      <Line Type="bytes" Address="0x04373dba" Value="e92157ff049090" />
+    </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="VR Pro: soft shadow filter 12" Note="PS5 Pro, the VR graphics page's Shadows PRO on the PS5 preset: the softest shadow filter (12; the PS5 preset's 11, No RT shadows' 2), set in the settings block (code at 0x09369520). Applied by the payload at a VR launch. ps5-mvfg #228." Author="ps5-vi-vr, esp1esp1 (settings hook: VI-Patch #42)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x09369520" Value="c783700d000003000000c5fa11852cf9ffffe9cca800fb" />
+      <Line Type="bytes" Address="0x04373dfb" Value="e92057ff04909090" />
     </PatchList>
   </Metadata>
   <Metadata Title="the game" Name="First person (R3 + D-pad right)" Note="Press R3 + D-pad Right to switch between first and third person on foot. On by itself with VR." Author="ZiZc3" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
@@ -233,10 +271,14 @@
       <Line Type="bytes" Address="0x043741c5" Value="31c090909090" />
     </PatchList>
   </Metadata>
-  <Metadata Title="the game" Name="No RT shadows" Note="No ray-traced shadows from cars, people and lamps, the fast soft-shadow filter: GPU headroom. On by itself at a VR launch." Author="nayr (HSgod's low_shadows)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+  <Metadata Title="the game" Name="No RT shadows" Note="No ray-traced shadows from cars, people and lamps: GPU headroom. Comes with the fast soft-shadow filter (below). On by itself at a VR launch." Author="nayr (HSgod's low_shadows)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
     <PatchList>
       <Line Type="bytes" Address="0x045bc678" Value="b10090909090" />
       <Line Type="bytes" Address="0x0332e07d" Value="b10090909090" />
+    </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="Fast soft-shadow filter" Note="The cheapest shadow filter (2 instead of 11 / 12): harder shadow edges, GPU headroom. Goes in with No RT shadows, except under the VR Shadows row's PRO." Author="nayr (HSgod's low_shadows)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
       <Line Type="bytes" Address="0x04374350" Value="31c090909090" />
     </PatchList>
   </Metadata>
@@ -245,9 +287,10 @@
       <Line Type="bytes" Address="0x0437444f" Value="31c090909090" />
     </PatchList>
   </Metadata>
-  <Metadata Title="the game" Name="Shadow maps 1280" Note="Sun shadow maps 1280 instead of 2048 / 4096: GPU headroom. On by itself at a VR launch." Author="HSgod" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+  <Metadata Title="the game" Name="Shadow maps 1280" Note="Sun shadow maps 1280 instead of 2048 / 4096, set in the settings block (code at 0x093694e0): GPU headroom. On by itself at a VR launch." Author="HSgod, esp1esp1 (settings hook: VI-Patch #42)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
     <PatchList>
-      <Line Type="bytes" Address="0x04374417" Value="b80100000090" />
+      <Line Type="bytes" Address="0x093694e0" Value="c783640c0000010000004c8da3180c0000e9cba800fb" />
+      <Line Type="bytes" Address="0x04373dba" Value="e92157ff049090" />
     </PatchList>
   </Metadata>
   <Metadata Title="the game" Name="Reflections half size" Note="Reflection map 128 instead of 256: GPU headroom. On by itself at a VR launch." Author="HSgod" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
