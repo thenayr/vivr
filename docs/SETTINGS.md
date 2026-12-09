@@ -140,6 +140,8 @@ when frame generation loads.
 | `ps5-fg-vr-eye-scale` | eye image size, 1.0 .. 1.5, read at the game's start (a menu change shows from the next start). Higher is sharper and costs GPU time and memory; a scale that does not fit steps down by 0.05 to the largest that does (1.40, 2688x3024 per eye, fit with and without Pro mode on 2026-12-10) | 1.40 | no |
 | `ps5-fg-vr-sharp` | sharpening, 0 .. 1 | 1.0 | yes |
 | `ps5-fg-vr-gamma` | headset brightness lift, 1 .. 2.5 | 1 | yes |
+| `ps5-fg-vr-white` | HDR output only: the nits shown as the headset's white, 40 .. 2000 (higher is dimmer). Absent or `auto` = AUTO: 1.65 x the UI white of the game's own Paper White (Paper White 0 / 30 / 50 / 100 = 157 / 449 / 578 / 1700), 500 if the game's settings can't be read. AUTO because the game sets its brightness by its own Paper White, not the console's calibration ([hdr.md](hdr.md)). The VR log's `stereo: HDR white` line. Menu: VR picture > HDR white | AUTO | yes |
+| `ps5-fg-vr-hdr-hw-off` | present = with HDR output the eye pass unpacks the 10-bit frame by hand (bilinear only), the old path; absent = the hardware decodes it (2_10_10_10 views), with the sharper Catmull-Rom read like SDR and ~0.8 ms a block less warp ([hdr.md](hdr.md)). The VR log's `stereo: HDR frames` lines. An A/B switch | absent | yes |
 | `ps5-fg-vr-warp` | lens matching | 1.3 | yes |
 | `ps5-fg-vr-edge-fade` | fade the window's edge to black over this many degrees | 3 | yes |
 | `ps5-fg-vr-hz` | `120` = the headset's 120 Hz mode (the game at 40 fps: over the GPU budget in busy places). On no menu page | 90 Hz | no (next VR start) |

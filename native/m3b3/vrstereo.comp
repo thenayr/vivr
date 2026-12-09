@@ -56,8 +56,10 @@ layout(push_constant) uniform PC
                   // bits 24-31: the window's edges fade to black over this many tenths of a degree
     uint phase;   // bits 0-1: 0 mark where each depth texel lands, 1 the eye pair, 2 clear the marks; bit 4: the window's
                   // turned edges; bit 5: edge-guided depth; bit 6 (phase 0): UI over the world in front (ui_disparity);
-                  // bit 7 (phases 1, 3): the UI tinted green (a check of what ui_disparity counts as UI); bits 16-31:
-                  // the pair's tag, which its marks carry
+                  // bit 7 (phases 1, 3): the UI tinted green (a check of what ui_disparity counts as UI); bits 8-14:
+                  // kept for the gap-fill line (8-10 the fill, 11-14 the edges); bit 15: the HDR frame's descriptor
+                  // is 2_10_10_10_UNORM, decoded by the hardware (packed()); bits 16-31: the pair's tag, which its
+                  // marks carry
     float tw;     // the window's half-width tangent (16:9)
     float out_l, in_l, out_r, in_r, top, bottom; // the headset's tangents per eye: temple, nose, up, down
     float rot[9]; // the head's frame to the window's, rows (x right, y up, -z ahead)
@@ -341,11 +343,14 @@ float eye_share(int e)
 // HDR output: the frame image holds the game's packed 2:10:10:10 words in its R8G8B8A8 bytes (mvfg.inc), which a
 // sampler would read as rainbow colours. The bytes go back into the word and its three 10-bit channels come out.
 // Filtering packed bytes would be garbage, so the 2:1 downsample's bilinear sample is four unpacked texels.
+// pc.phase bit 15 (vr.inc VR_PHASE_HW): the frame's descriptor says 2_10_10_10_UNORM, so the hardware decodes the
+// words on every sample (bilinear and Catmull-Rom too) and nothing is unpacked here
+bool packed() { return (pc.flags & 1u) != 0u && (pc.phase & 0x8000u) == 0u; }
 vec4 fetch(ivec2 p)
 {
     const ivec2 q = clamp(p, ivec2(0), ivec2(int(SRC_W) - 1, int(SRC_H) - 1));
     const vec4 b = texelFetch(src, q, 0);
-    if ((pc.flags & 1u) == 0u)
+    if (!packed())
         return b;
     const uvec4 u = uvec4(b * 255.0 + 0.5);
     const uint w = u.r | (u.g << 8u) | (u.b << 16u) | (u.a << 24u);
@@ -390,7 +395,7 @@ float disparity(vec2 q)
 // the frame at 4K position q, bilinear (the packed 10-bit words unpacked first)
 vec4 frame_at(vec2 q)
 {
-    if ((pc.flags & 1u) == 0u)
+    if (!packed())
         return textureLod(src, q / vec2(textureSize(src, 0)), 0.0);
     const vec2 g = q - 0.5;
     const ivec2 i = ivec2(floor(g));
@@ -433,7 +438,7 @@ vec4 frame_fine(vec2 q, vec2 spp, float fw)
         const vec2 d = 0.25 * spp;
         return 0.25 * (frame_at(q - d) + frame_at(q + vec2(d.x, -d.y)) + frame_at(q + vec2(-d.x, d.y)) + frame_at(q + d));
     }
-    if ((pc.flags & 17u) != 16u || fw <= 0.0) // HDR words are unpacked by hand: bilinear
+    if ((pc.flags & 16u) == 0u || packed() || fw <= 0.0) // HDR words unpacked by hand: bilinear
         return frame_at(q);
     return fw >= 1.0 ? catmull_rom(q) : mix(frame_at(q), catmull_rom(q), fw);
 }

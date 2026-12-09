@@ -50,7 +50,10 @@ extern "C" int32_t sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, 
 #define VR_SHARP_FLAG VIVR_DIR "ps5-fg-vr-sharp" /* contrast-adaptive sharpening of the eye pairs, 0 .. 1, live */
 #define VR_SHARP_DEFAULT 1.0f
 #define VR_WHITE_FLAG VIVR_DIR "ps5-fg-vr-white" /* HDR output: the nits shown as the headset's white, live */
-#define VR_WHITE_DEFAULT 200.0f
+#define VR_WHITE_DEFAULT 0.0f    /* AUTO (no file, or not a number): from the game's Paper White, vr_white_auto */
+#define VR_WHITE_FALLBACK 500.0f /* AUTO when the game's settings can't be read: between AUTO's 449 and 578 at Paper
+                                  * White 30 and 50, and the tester's pick in play (2026-12-07); 200, the old fixed
+                                  * default, put the default Paper White's menus (~350 nits) in the roll-off */
 #define VR_GAMMA_FLAG VIVR_DIR "ps5-fg-vr-gamma" /* the eye images' gamma: > 1 lifts dark areas (dusk), 1 .. 2.5, live */
 #define VR_GAMMA_DEFAULT 1.0f
 /* lens-matched eye images (Hmd2's lookup tables, vr_warp_fill): 0 (rectilinear) .. 1.5. Whether Hmd2 gets the tables
@@ -137,6 +140,9 @@ static volatile bool g_vr_aim_ok = false; /* aiming down the sights in first per
  * laggier; a 3 degree fade was liked (6 less) */
 #define VR_EDGE_FADE_FLAG VIVR_DIR "ps5-fg-vr-edge-fade"
 #define VR_EDGE_FADE_DEFAULT 3.0f
+/* exists: HDR frames unpacked by hand in the eye pass (bilinear only), as before the hardware 10-bit read
+ * (vr_hw_prepare); live, an A/B switch */
+#define VR_HDR_HW_OFF_FLAG VIVR_DIR "ps5-fg-vr-hdr-hw-off"
 #define VR_TIMING_FLAG VIVR_DIR "ps5-fg-vr-timing" /* exists: a `timing:` line a second (vr_timing_log), live */
 #define VR_PHASE_FLAG VIVR_DIR "ps5-fg-vr-phase" /* us after the VR port's vblank each frame begins, live */
 /* exists: the eye-tracking probe (vr_gaze_poll) - Hmd2's gaze on, a `gaze:` line a second and a green ring in the
@@ -523,7 +529,7 @@ static float g_vr_fov[4] = {1.842f, 0.947f, 1.329f, 1.329f}; /* the headset's ta
 static volatile float g_vr_ipd_mm = VR_IPD_DEFAULT; /* the eye baseline; 0 = flat (both eyes the TV's frame) */
 static volatile float g_vr_sharp = VR_SHARP_DEFAULT;
 static volatile bool g_vr_10bit = true; /* the eye layers' T# FORMAT 50, vrstereo.comp flags bit 2; set at output start */
-static volatile float g_vr_white = VR_WHITE_DEFAULT;
+static volatile float g_vr_white = VR_WHITE_FALLBACK;
 static volatile float g_vr_gamma = VR_GAMMA_DEFAULT;
 static volatile bool g_vr_fine = true;  /* Catmull-Rom reads of the frame (VR_BILINEAR_FLAG), vrstereo.comp flags bit 4 */
 static volatile float g_vr_warp = 0.0f; /* the lens matching the pass draws with and the tables hold, flags bits 16-23 */
@@ -581,6 +587,19 @@ static VkPipelineLayout g_vr_st_layout = VK_NULL_HANDLE;
 static VkDescriptorSetLayout g_vr_st_dsl = VK_NULL_HANDLE;
 static VkDescriptorSet g_vr_st_gen[2][2] = {}; /* [generation][output set] */
 static VkDescriptorSet g_vr_st_real[3] = {};   /* [frame count % 3] */
+/* THE HDR FRAME READ BY THE HARDWARE (2026-12-08). With HDR output the frames hold the game's 2:10:10:10 words in
+ * R8G8B8A8 images; vrstereo.comp unpacked them by hand (4 fetches a bilinear sample, no Catmull-Rom): the warp 3.82 ms
+ * a block in HDR against ~3.0 in SDR with Catmull-Rom (console 2026-12-08, PSSR 52 %, foveation on). Here each pair
+ * reads its frame through a dummy view of ours whose raw descriptor (the driver's raw-view hook, lsfg_hdr.inc
+ * lh_words: ps5vk's own words for these images with format word 50, 2_10_10_10_UNORM) names that frame: the hardware
+ * decodes the words on every sample. ps5vk builds a descriptor when a dispatch is recorded, so the words go in before
+ * the pair's dispatches and come out after them: one slot of the driver's 8 at a time, and the frame generator keeps
+ * reading the same images through its own views as bytes. [0] gen 0, [1] gen 1, [2] the real frame. */
+#define VR_PHASE_HW 0x8000u /* vrstereo.comp pc.phase bit 15: the frame is decoded by the hardware (packed()) */
+static VkImageView g_vr_hw_view[3] = {};
+static VkDescriptorSet g_vr_st_hw[3] = {};
+static bool g_vr_hw_ok = false;             /* the views, sets and every frame's address are usable */
+static volatile bool g_vr_hw_off = false;   /* VR_HDR_HW_OFF_FLAG */
 /* THE HUD PULLED INTO VIEW (vrstereo.comp hud_at). The game draws its whole UI into its own 3840x2160 RGBA8 layer
  * (premultiplied) and blends it onto the picture (upstream PR #138, idarius: found with its command-buffer probe). The
  * eye pass reads that layer through the game's own image descriptor, installed on a dummy view of ours (mvview.inc's
@@ -1396,9 +1415,9 @@ static void vr_stereo_init(VkDevice device, VmaAllocator allocator)
     VkDescriptorPool pool = VK_NULL_HANDLE;
     if (ok)
     {
-        VkDescriptorPoolSize ps[3] = {{CS, 14}, {ST, 21}, {SB, 42}};
+        VkDescriptorPoolSize ps[3] = {{CS, 20}, {ST, 30}, {SB, 60}}; /* 10 sets: 2 + 3 + 6 each */
         VkDescriptorPoolCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        ci.maxSets = 7;
+        ci.maxSets = 10;
         ci.poolSizeCount = 3;
         ci.pPoolSizes = ps;
         ok = vkCreateDescriptorPool(device, &ci, nullptr, &pool) == VK_SUCCESS;
@@ -1432,6 +1451,22 @@ static void vr_stereo_init(VkDevice device, VmaAllocator allocator)
             ok = (g_vr_st_gen[g][t] = make_set(g_backend->OutputView((uint32_t)g, (uint32_t)t), g_fg_lvl[g][0])) != nullptr;
     for (int r = 0; ok && r < 3; r++)
         ok = (g_vr_st_real[r] = make_set(g_backend->FrameView((uint64_t)r), g_fg_dil)) != nullptr;
+    /* the hardware 10-bit read: optional (without it HDR is unpacked by hand, as before) */
+    if (ok)
+    {
+        bool hw = true;
+        for (int i = 0; hw && i < 3; i++)
+            hw = (g_vr_hw_view[i] = mv_dummy_view(device, allocator, VK_FORMAT_R8G8B8A8_UNORM)) != VK_NULL_HANDLE &&
+                 (g_vr_st_hw[i] = make_set(g_vr_hw_view[i], i < 2 ? g_fg_lvl[i][0] : g_fg_dil)) != VK_NULL_HANDLE;
+        for (uint32_t i = 0; hw && i < 7; i++)
+        {
+            const uintptr_t a = (uintptr_t)(i < 3 ? g_backend->FrameMappedAt(i) : g_backend->OutputMapped((i - 3) / 2u, (i - 3) % 2u));
+            hw = a != 0 && (a & 0x1fffffu) == 0;
+        }
+        g_vr_hw_ok = hw;
+        flog(VR_LOG, "stereo: HDR frames decoded by the hardware: %s\n",
+             hw ? "ready (" VR_HDR_HW_OFF_FLAG " unpacks them by hand)" : "UNAVAILABLE (no view, set or 2 MB aligned mapping): unpacked by hand");
+    }
     if (ok)
     {
         g_vr_eye = (uint8_t *)mapped;
@@ -1439,7 +1474,7 @@ static void vr_stereo_init(VkDevice device, VmaAllocator allocator)
         g_vr_panel = (uint32_t *)((uint8_t *)mapped + panel_off);
         g_vr_hands = (uint32_t *)((uint8_t *)mapped + hands_off);
     }
-    flog(VR_LOG, "stereo: pass + %llu MiB eye buffer at %p + 7 sets -> %s\n", (unsigned long long)(eye_bytes >> 20), mapped,
+    flog(VR_LOG, "stereo: pass + %llu MiB eye buffer at %p + 7 sets (+3 for HDR) -> %s\n", (unsigned long long)(eye_bytes >> 20), mapped,
          ok ? "ready (eye pairs while VR is on and mvfg runs)" : "FAILED: flat only");
     vr_log_free_dmem("after setup"); /* the headroom left for a larger eye scale */
 }
@@ -3600,7 +3635,7 @@ static uint32_t vr_land_tag(uint64_t frame)
 static void vr_pair_phase(VkCommandBuffer cmd, vr_stereo_push &pc, uint32_t phase, uint32_t gx, uint32_t gy,
                           blk_kind kind)
 {
-    pc.phase = phase;
+    pc.phase = phase | (pc.phase & VR_PHASE_HW);
     vkCmdPushConstants(cmd, g_vr_st_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, gx, gy, 1);
     g_blk_dispatches++;
@@ -3623,6 +3658,19 @@ static uint64_t vr_record_pair(VkCommandBuffer cmd, uint32_t target, int gen, fl
         g_fg_head.applied && !turn ? g_vr_pose_cur : vr_pose_lerp(g_vr_pose_prev, g_vr_pose_cur, t);
     vr_stereo_push pc = g_vr_block_pc;
     VkDescriptorSet set = gen >= 0 ? g_vr_st_gen[gen][target & 1u] : g_vr_st_real[g_fg_block_count % 3];
+    /* HDR: the frame through its 2_10_10_10 view (g_vr_hw_view), its words in for this pair's dispatches only. HDR
+     * from the block's push constants (flags bit 0), as packed() reads it, not g_fg_hdr again: it can change between */
+    const int hw = g_vr_hw_ok && (pc.flags & 1u) && !g_vr_hw_off ? (gen >= 0 ? gen : 2) : -1;
+    if (hw >= 0)
+    {
+        const uintptr_t a = (uintptr_t)(gen >= 0 ? g_backend->OutputMapped((uint32_t)gen, target & 1u)
+                                                 : g_backend->FrameMappedAt(g_fg_block_count % 3));
+        uint32_t w[8];
+        lh_words(a, LH_FMT_2101010, w);
+        ps5vk_ps5_set_raw_view(g_vr_hw_view[hw], w);
+        set = g_vr_st_hw[hw];
+    }
+    pc.phase = hw >= 0 ? VR_PHASE_HW : 0u; /* vr_pair_phase keeps the bit in every dispatch of the pair */
     pc.slot = (uint32_t)(frame % VR_EYES);
     if (g_vr_hands)
     { /* the controllers, in this pair's render pose's frame, where they are when it shows: the pairs show a refresh
@@ -3660,6 +3708,8 @@ static uint64_t vr_record_pair(VkCommandBuffer cmd, uint32_t target, int gen, fl
     vr_pair_phase(cmd, pc, 3u | turned | guide | show | (tag << 16), (g_vr_eye_w + 7u) / 8u, ((g_vr_eye_h + 1u) / 2u + 7u) / 8u, BLK_PAIR);
     if (tag > VR_LAND_TAGS - VR_LAND_CLEAR_RUN)
         vr_pair_phase(cmd, pc, 2u | (tag << 16), eye_gx, eye_gy, BLK_CLEAR);
+    if (hw >= 0)
+        ps5vk_ps5_set_raw_view(g_vr_hw_view[hw], nullptr); /* recorded: the slot back to the driver's table */
     return frame;
 }
 
@@ -5574,6 +5624,33 @@ static void vr_haze_poll(void)
                      : "AUTO: on (the heat-haze reset fix zeroes the haze input after each reset)");
 }
 
+/* HDR white AUTO: from the game's own HDR settings. GTA ignores the console's HDR calibration and tone-maps to its menu's
+ * Max Brightness / Black Levels / Paper White, so its PQ output is already shaped by them; the headset's white follows
+ * Paper White. The settings block: *(*(GAME_BASE + 0xe76f510) + 8), +0xc34 HDR on, +0xc38 Paper White 0..100
+ * ("hdrIntensity" in the sandbox's settings.xml), +0xc48 Max Brightness nits (VI-Patch issue #42; read live on the
+ * console 2026-12-06, and the eboot's own reader at 0x64b16f3 takes the same pointers).
+ * Paper White -> the UI's white in the frame, nits (console 2026-12-07, the HDR calibration page's text, PQ decoded:
+ * 0 -> 95, 30 -> 272 raw buffer, 100 -> 1030 from HDR screenshots, which read 2-6 % over the buffer; 50 -> ~350
+ * HDTVTest's measurement). The owner's A/B at Paper White 30 (272 nits): 400 best on the dark test image, 500 in play,
+ * so white = 1.65 x the UI's white, which puts it at 0.6 of white, under vrstereo.comp hdr_to_sdr's 0.75 knee. */
+#define VR_GAME_SETTINGS_VA 0xe76f510ull
+#define VR_WHITE_PER_UI 1.65f
+static float vr_white_auto(int *paper)
+{
+    static const float PW[4] = {0.0f, 30.0f, 50.0f, 100.0f}, NITS[4] = {95.0f, 272.0f, 350.0f, 1030.0f};
+    const uint64_t g = rp_q(GAME_BASE + VR_GAME_SETTINGS_VA), s = g ? rp_q(g + 8) : 0;
+    uint32_t v[2] = {2u, 101u}; /* +0xc34 HDR on, +0xc38 Paper White: not plausible unless read */
+    if (!s || !rp_rd(s + 0xc34, v, sizeof(v)) || v[0] > 1u || v[1] > 100u)
+        return VR_WHITE_FALLBACK;
+    const float p = (float)v[1];
+    int i = 0;
+    while (i < 2 && p > PW[i + 1])
+        i++;
+    const float ui = NITS[i] + (NITS[i + 1] - NITS[i]) * (p - PW[i]) / (PW[i + 1] - PW[i]);
+    *paper = (int)v[1];
+    return VR_WHITE_PER_UI * ui;
+}
+
 /* VR wanted: VR_OFF_FLAG absent. VR_FLAG's content, a number = the window's half-width tangent, `auto` (also no file) =
  * the game's field of view (vr_record). The baseline file's, the eye baseline in mm (0 = flat). */
 static bool vr_poll_flag(void)
@@ -5629,11 +5706,18 @@ static bool vr_poll_flag(void)
         g_vr_sharp = sh;
         flog(VR_LOG, "stereo: sharpening %.2f\n", (double)sh);
     }
-    const float wh = vr_read_number(VR_WHITE_FLAG, VR_WHITE_DEFAULT, 40.0f, 2000.0f);
+    const float wset = vr_read_number(VR_WHITE_FLAG, VR_WHITE_DEFAULT, 40.0f, 2000.0f);
+    int pw = -1;
+    const float wh = wset > 0.0f ? wset : vr_white_auto(&pw);
     if (wh != g_vr_white)
     {
         g_vr_white = wh;
-        flog(VR_LOG, "stereo: HDR white at %.0f nits\n", (double)wh);
+        if (wset > 0.0f)
+            flog(VR_LOG, "stereo: HDR white at %.0f nits\n", (double)wh);
+        else if (pw >= 0)
+            flog(VR_LOG, "stereo: HDR white at %.0f nits (AUTO: the game's Paper White %d)\n", (double)wh, pw);
+        else
+            flog(VR_LOG, "stereo: HDR white at %.0f nits (AUTO: the game's settings not readable)\n", (double)wh);
     }
     const float gv = vr_read_number(VR_GAMMA_FLAG, VR_GAMMA_DEFAULT, 1.0f, 2.5f);
     if (gv != g_vr_gamma)
@@ -5737,6 +5821,13 @@ static bool vr_poll_flag(void)
     g_vr_fp_start = !sw_on(VR_FP_START_OFF_FLAG);
     g_vr_hud = !sw_on(VR_HUD_OFF_FLAG);
     g_vr_edge_guide = vr_read_number(VR_EDGE_GUIDE_FLAG, 0.0f, 0.0f, 1.0f) >= 0.5f;
+    {
+        const bool off = sw_on(VR_HDR_HW_OFF_FLAG);
+        if (off != g_vr_hw_off)
+            flog(VR_LOG, "stereo: HDR frames %s\n",
+                 off ? "unpacked by hand (" VR_HDR_HW_OFF_FLAG ")" : "decoded by the hardware (2_10_10_10 views)");
+        g_vr_hw_off = off;
+    }
     g_vr_ui_depth = !sw_on(VR_UI_DEPTH_OFF_FLAG);
     g_vr_ui_show = sw_on(VR_UI_DEPTH_SHOW_FLAG);
     vr_pssr_live_poll();
@@ -5925,9 +6016,9 @@ static void vr_hdr_hint(void)
     if (g_fg_hdr && !s_said_hdr && t - s_hdr_since >= NS_TO_TSC(VR_HDR_HINT_NS))
     {
         s_said_hdr = true;
-        flog(VR_LOG, "VR: the game outputs HDR - the headset is told it shows sharper with HDR off\n");
-        vr_say_show("HDR is on. The headset can't show HDR: VR is sharper and lighter with it off|"
-                    "Settings > Screen and Video > Video Output > HDR",
+        flog(VR_LOG, "VR: the game outputs HDR - the headset is told it is tone-mapped, and where its brightness is\n");
+        vr_say_show("HDR is on: tone-mapped for the headset|"
+                    "Brightness: VR picture > HDR white (AUTO follows the game's Paper White)",
                     8000000000ull);
     }
     else if (!g_fg_hdr_voted && !s_said_unsure && t - s_since >= NS_TO_TSC(10000000000ull))

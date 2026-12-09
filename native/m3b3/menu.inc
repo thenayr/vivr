@@ -810,7 +810,7 @@ struct mvr_num
 static const mvr_num MVR_NUM[] = {
     {IT_VRSHARP, VR_SHARP_FLAG, VR_SHARP_DEFAULT, 4, {0.0f, 0.35f, 0.7f, 1.0f}},
     {IT_VRLIFT, VR_GAMMA_FLAG, VR_GAMMA_DEFAULT, 4, {1.0f, 1.2f, 1.4f, 1.7f}},
-    {IT_VRWHITE, VR_WHITE_FLAG, VR_WHITE_DEFAULT, 5, {100.0f, 150.0f, 200.0f, 300.0f, 400.0f}},
+    {IT_VRWHITE, VR_WHITE_FLAG, VR_WHITE_DEFAULT, 6, {0.0f, 200.0f, 300.0f, 400.0f, 500.0f, 700.0f}}, /* 0: AUTO, no file */
     {IT_VREDGE, VR_EDGE_FADE_FLAG, VR_EDGE_FADE_DEFAULT, 4, {0.0f, 3.0f, 6.0f, 10.0f}},
     {IT_VRSCALE, VR_EYE_SCALE_FLAG, VR_EYE_SCALE_DEFAULT, 5, {1.0f, 1.1f, 1.25f, 1.4f, 1.5f}},
     {IT_VRLENS, VR_WARP_FLAG, VR_WARP_DEFAULT, 3, {0.0f, 1.0f, 1.3f}},

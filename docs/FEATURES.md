@@ -284,8 +284,8 @@ files. At a VR launch a recommended set goes in automatically, and you keep your
   default generator need none — it is never included here.
 - Setup: two files. Mark the game as a PS VR2 app once (`vr-enable.elf`), send the auto launcher
   (`ps5-vi-vr-auto.elf`), and start the game with the headset on: VR and head tracking are on by default.
-  **For VR, turn the console's HDR off** — the headset can't show HDR, and HDR on costs the
-  picture sharpness and GPU time. Leave the game's 40 FPS / 60 FPS and 120 Hz-forced patches off in VR.
+  **HDR works in VR:** VIVR tone-maps the game's HDR for the headset, its brightness taken from the game's own
+  Paper White ([HDR in the headset](hdr.md)). Leave the game's 40 FPS / 60 FPS and 120 Hz-forced patches off in VR.
 
 ---
 
