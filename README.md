@@ -112,6 +112,14 @@ changing anything. To stay on the TV with the headset on, set **VR headset** OFF
 on the TV. An older install's `/data/ps5-fg-*` files are moved into `/data/vivr/` on the launcher's first run; nothing
 else in `/data` is touched.
 
+**With [ps5-mvfg](https://github.com/Swordpdf/ps5-mvfg) also running** (e.g. both in the payload manager's autoload),
+the two share the launches: with no PS VR2 connected (or VR headset OFF) the game starts with ps5-mvfg and its own
+settings, and a notification says so; with the headset connected, VIVR pauses ps5-mvfg's waiting loader and starts the
+game in VR, and lets ps5-mvfg go on once you unplug the headset with the game closed. VIVR shows up in the payload
+manager as `ps5-vi-vr-auto.elf` and `ps5-vi-vr.elf`, ps5-mvfg as `auto-ps5-mvfg.elf` and `ps5-mvfg.elf`. To have VIVR
+end ps5-mvfg instead and start every launch itself, create `/data/vivr/ps5-fg-mvfg-autokill`. Ending VIVR in the payload
+manager while it has ps5-mvfg paused leaves ps5-mvfg paused: end ps5-mvfg as well and send it again.
+
 ## Controls
 
 ### DualSense

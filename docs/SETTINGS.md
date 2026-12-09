@@ -93,6 +93,7 @@ when frame generation loads.
 | File | Value | Default | Live |
 |---|---|---|---|
 | `ps5-fg-vr-off` | present = VR off: the game always starts on the TV (menu: VR headset, the TV main page's first row) | VR on | next launch |
+| `ps5-fg-mvfg-autokill` | present = with upstream ps5-mvfg running too, VIVR's launcher ends it and VIVR starts every launch, flat ones too. Absent: a launch with no PS VR2 (or VR off) is left to ps5-mvfg and its settings; with the PS VR2 connected VIVR pauses ps5-mvfg's waiting loader (`ps5-fg-mvfg-paused.pid` names it) | share with ps5-mvfg | yes (the launcher, with the game closed) |
 | `ps5-fg-vr` | the VR screen size: `auto` (the window matches the game's field of view, also with no file), `auto0.9` / `auto1.1` (smaller / larger), or a number (a fixed half-width tangent) | `auto` | yes |
 | `ps5-fg-vr-ipd` | eye baseline in mm (`0` = flat image) | 63 | yes |
 | `ps5-fg-vr-cap` | the nearest depth: the largest disparity in eye pixels; nearer things show at that one depth (menu: VR 3D & head > Nearest depth, 64 / 96 / 128 / 160) | 160 | yes |

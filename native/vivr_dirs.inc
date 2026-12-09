@@ -15,7 +15,7 @@
  * (m3b3/fmradio.inc) and places its caves elsewhere. So /data/ps5-lsfg/ exists in the root (empty unless ps5-mvfg
  * keeps its Lossless.dll there): nothing of ours reads it (the module's folder is VIVR_DIR "ps5-lsfg"), and the radio
  * may attach as the game starts, before the module, so the launcher and the loader make it here, before any launch.
- * Not /data/ps5-fg-auto.pid: the launcher treats a root one as an older launcher's lock (ps5fg_auto.c AUTO_LOCK_OLD). */
+ * Not /data/ps5-fg-auto.pid: that is upstream ps5-mvfg v0.8's launcher lock (the same file name). */
 static void vivr_dirs(void) {
     (void)mkdir(VIVR_DIR_NAME, 0777);
     (void)mkdir(VIVR_DIR "ps5-lsfg", 0777);

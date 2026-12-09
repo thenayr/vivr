@@ -49,12 +49,8 @@
 #define GUARD VIVR_DIR "ps5-fg-guard"            /* frame generation loaded, not yet seen running properly */
 #define AUTO_STOP VIVR_DIR "ps5-fg-auto-stop"     /* a newer launcher asks this one to exit */
 #define ARMED_LOCK VIVR_DIR "ps5-fg-armed.pid"   /* the payload that waits for the launch (ps5fg.c) */
-/* an older launcher (VIVR before c106, or upstream ps5-mvfg up to v0.8: the same names) keeps its lock and stop file in
- * /data's root, so the handover (take_auto_lock) checks both places and ends it by name as well. */
-#define AUTO_LOCK_OLD "/data/ps5-fg-auto.pid"
-#define AUTO_STOP_OLD "/data/ps5-fg-auto-stop"
-#define ARMED_LOCK_OLD "/data/ps5-fg-armed.pid"
-#define AUTOARM_FLAG_OLD "/data/ps5-fg-autoarm"
+/* /data's root (ps5-fg-auto.pid, -auto-stop, -armed.pid, -autoarm) is upstream ps5-mvfg's (v0.8, the same file names):
+ * not touched - until v0.2.2 the handover wrote its stop file there and ended its launcher by name */
 #define HEALTHY_GEN 300                       /* generated frames that count as "running properly" (5-10 s) */
 
 /* the payload, embedded at build time (build.sh copies it to a path without spaces) */
@@ -261,6 +257,7 @@ static int send_payload(void) {
 }
 
 #include "../one/locks.inc" /* the lock files, with the owner's start time (shared with the one payload) */
+#include "../one/mvfg_coexist.inc" /* VIVR next to upstream ps5-mvfg: who takes a launch */
 
 static int alive(pid_t p) {
     return p > 0 && p != getpid() && (kill(p, 0) == 0 || errno == EPERM);
@@ -269,24 +266,18 @@ static pid_t pid_in(const char *path) {
     char b[16] = {0};
     return read_text(path, b, sizeof(b)) ? (pid_t)atoi(b) : 0;
 }
-/* the live owner from the folder lock, or an older build's root lock if the folder one is gone */
-static pid_t lock_owner2(const char *path, const char *old, int *verified) {
-    const pid_t p = lock_owner(path, verified);
-    return p > 0 ? p : lock_owner(old, verified);
-}
 /* one launcher at a time: a newer one replaces the running one (asks it to exit; one that does not is ended after
- * 6 s - only when its lock's start time proves the pid is still that launcher). An older launcher keeps its lock in
- * /data's root (AUTO_LOCK_OLD), so the stop is sent to both places and, failing a verified kill, by process name. */
+ * 6 s - only when its lock's start time proves the pid is still that launcher). By its lock in VIVR_DIR, which an older
+ * VIVR named like ps5-mvfg (locks.inc) keeps too, and by VIVR's own process name. */
 static void take_auto_lock(void) {
     int verified = 0;
-    pid_t p = lock_owner2(AUTO_LOCK, AUTO_LOCK_OLD, &verified);
+    pid_t p = lock_owner(AUTO_LOCK, &verified);
     if (p == getpid())
         p = 0;
     /* the lock names this launcher first: the old one exits when it sees AUTO_STOP and a lock that is not its own */
     lock_write(AUTO_LOCK);
     if (p > 0) {
         touch(AUTO_STOP);
-        touch(AUTO_STOP_OLD); /* an older build checks /data's root */
         for (int i = 0; i < 12 && alive(p); i++)
             usleep(500000);
         if (alive(p)) {
@@ -305,31 +296,26 @@ static void take_auto_lock(void) {
     }
     {
         /* a payload an older launcher armed carries the old build: with the game closed it is only waiting - end it,
-         * so this launcher arms its own (with the game running it may be loading: leave it). By a verified lock (folder
-         * or root), or by name. */
+         * so this launcher arms its own (with the game running it may be loading: leave it). By a verified lock, or by
+         * name. */
         int armed_verified = 0;
-        const pid_t armed = lock_owner2(ARMED_LOCK, ARMED_LOCK_OLD, &armed_verified);
+        const pid_t armed = lock_owner(ARMED_LOCK, &armed_verified);
         if (armed > 0 && armed_verified && find_game() <= 0) {
             (void)kill(armed, SIGKILL);
             usleep(300000);
             (void)unlink(ARMED_LOCK);
-            (void)unlink(ARMED_LOCK_OLD);
             (void)unlink(AUTOARM_FLAG);
-            (void)unlink(AUTOARM_FLAG_OLD);
             logf_("stopped the payload the old launcher had armed (pid %d)\n", (int)armed);
         }
         /* an armed payload found by name, with the game closed: it carries an older build */
         if (find_game() <= 0 && kill_named(ONE_PROC_NAME) > 0) {
             usleep(300000);
             (void)unlink(ARMED_LOCK);
-            (void)unlink(ARMED_LOCK_OLD);
             (void)unlink(AUTOARM_FLAG);
-            (void)unlink(AUTOARM_FLAG_OLD);
             logf_("stopped an armed payload found by name\n");
         }
     }
     (void)unlink(AUTO_STOP);
-    (void)unlink(AUTO_STOP_OLD);
 }
 /* a newer launcher took over: exit (checked in every wait) */
 static void check_stop(void) {
@@ -341,6 +327,128 @@ static void check_stop(void) {
 static void nap(unsigned s) {
     sleep(s);
     check_stop();
+}
+
+/* VIVR next to upstream ps5-mvfg (mvfg_coexist.inc), every second while the game is closed: the autokill switch ends
+ * ps5-mvfg; otherwise its armed loader is paused while a PS VR2 is connected and VR is on (the next launch is VIVR's),
+ * and resumed once not (the next launch is ps5-mvfg's). Every step checks the game is still closed. Within
+ * MVFG_SETTLE_S of the game closing nothing is ended or resumed, and no ps5-mvfg process that was there while the game
+ * ran is paused (it may still be finishing with the game); a loader ps5-mvfg's launcher armed since then has touched
+ * nothing and is paused right away - else a flat session followed by a VR launch within 20 s went to ps5-mvfg. */
+static long long g_game_closed_at = -1; /* mono_s() when the game last closed; -1 = not seen running */
+static pid_t g_mvfg_session[8];         /* ps5-mvfg's loaders seen while the game ran */
+static int g_mvfg_session_n;
+static void mvfg_note_session(void) { /* while the game runs */
+    pid_t pid[8];
+    const int n = proc_named(MVFG_ONE_NAME, pid, NULL, 8);
+    for (int i = 0; i < n; i++) {
+        int known = 0;
+        for (int j = 0; j < g_mvfg_session_n; j++)
+            known |= g_mvfg_session[j] == pid[i];
+        if (!known && g_mvfg_session_n < 8)
+            g_mvfg_session[g_mvfg_session_n++] = pid[i];
+    }
+}
+/* ps5-mvfg's loader that may be paused now: running, and while settling not one from the session that just ended */
+static pid_t mvfg_pausable(int settling) {
+    pid_t pid[8];
+    int state[8];
+    const int n = proc_named(MVFG_ONE_NAME, pid, state, 8);
+    for (int i = 0; i < n; i++) {
+        int session = 0;
+        for (int j = 0; settling && j < g_mvfg_session_n; j++)
+            session |= g_mvfg_session[j] == pid[i];
+        if (state[i] != MVFG_SSTOP && !session)
+            return pid[i];
+    }
+    return 0;
+}
+static long long mono_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec;
+}
+static int proc_state(pid_t pid) { /* ki_stat, or -1 when gone */
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
+    unsigned char buf[8192]; /* the kernel's kinfo_proc can be larger than the SDK's (locks.inc) */
+    size_t len = sizeof(buf);
+    if (sysctl(mib, 4, buf, &len, NULL, 0) != 0 || len < sizeof(struct kinfo_proc))
+        return -1;
+    const struct kinfo_proc *kp = (const struct kinfo_proc *)buf;
+    return kp->ki_pid == pid ? kp->ki_stat : -1;
+}
+/* sig (SIGSTOP / SIGCONT) to pid until its state says it took (a pending stop can stick: Swordpdf/PS5SX2
+ * disc_speed8.c retries the same way); 1 = it did */
+static int mvfg_signal(pid_t pid, int sig) {
+    for (int i = 0; i < 10; i++) {
+        if (kill(pid, sig) != 0)
+            return 0;
+        for (int j = 0; j < 10; j++) {
+            const int st = proc_state(pid);
+            if (st < 0)
+                return 0;
+            if ((st == MVFG_SSTOP) == (sig == SIGSTOP))
+                return 1;
+            usleep(10000);
+        }
+    }
+    return 0;
+}
+static void mvfg_resume(pid_t pid, const char *why) {
+    if (mvfg_signal(pid, SIGCONT))
+        logf_("ps5-mvfg's loader (pid %d) resumed: %s - the next launch is ps5-mvfg's\n", (int)pid, why);
+    else
+        logf_("ps5-mvfg's loader (pid %d) could not be resumed (%s); end it and send ps5-mvfg again\n", (int)pid, why);
+    (void)unlink(MVFG_PAUSED);
+}
+static void mvfg_watch(void) {
+    const int settling = g_game_closed_at >= 0 && mono_s() - g_game_closed_at < MVFG_SETTLE_S;
+    int verified = 0;
+    pid_t paused = lock_owner(MVFG_PAUSED, &verified);
+    if (paused > 0 && (!verified || proc_state(paused) != MVFG_SSTOP))
+        paused = 0; /* gone, a pid reused, or resumed by someone else */
+    if (paused <= 0 && exists(MVFG_PAUSED))
+        (void)unlink(MVFG_PAUSED);
+    if (exists(MVFG_AUTOKILL)) {
+        if (settling)
+            return;
+        /* the launcher first: it would send a new loader */
+        const int n = kill_named(MVFG_AUTO_NAME) + kill_named(MVFG_ONE_NAME);
+        if (n > 0) {
+            (void)unlink(MVFG_PAUSED);
+            logf_("ended ps5-mvfg (%d process%s; %s is there): VIVR takes every launch\n", n, n == 1 ? "" : "es",
+                  MVFG_AUTOKILL);
+            notify("VIVR: ps5-mvfg ended (" MVFG_AUTOKILL ").\nVIVR starts the game, with or without the PS VR2.");
+        }
+        return;
+    }
+    char where[24];
+    const int vr = !exists(VIVR_DIR "ps5-fg-vr-off") && gp_psvr2(where, sizeof(where));
+    if (!vr) {
+        if (paused > 0 && !settling && find_game() <= 0)
+            mvfg_resume(paused, exists(VIVR_DIR "ps5-fg-vr-off") ? "VR is off" : "no PS VR2 connected");
+        return;
+    }
+    const pid_t mvfg = mvfg_pausable(settling);
+    if (mvfg <= 0 || find_game() > 0)
+        return;
+    if (!mvfg_signal(mvfg, SIGSTOP)) {
+        logf_("ps5-mvfg's loader (pid %d) could not be paused: a launch now is ps5-mvfg's, flat\n", (int)mvfg);
+        return;
+    }
+    if (find_game() > 0) { /* the game started meanwhile: ps5-mvfg may be writing into it - let it finish */
+        (void)mvfg_signal(mvfg, SIGCONT);
+        logf_("the game started while pausing ps5-mvfg's loader (pid %d): resumed, this launch is ps5-mvfg's\n",
+              (int)mvfg);
+        return;
+    }
+    if (paused > 0 && paused != mvfg) /* an older paused one (ps5-mvfg sent again): it stays paused, untracked */
+        logf_("ps5-mvfg's loader pid %d stays paused (a newer one, pid %d, is tracked now)\n", (int)paused, (int)mvfg);
+    lock_write_pid(MVFG_PAUSED, mvfg);
+    logf_("ps5-mvfg's loader (pid %d) paused: a PS VR2 is connected (%s) - the next launch is VIVR's\n", (int)mvfg,
+          where);
+    notify("VIVR: PS VR2 connected - ps5-mvfg paused, VIVR starts the game in VR.\n"
+           "Unplug the headset to give the launch back to ps5-mvfg.");
 }
 
 #include "../one/sensors.inc" /* the stats overlay's readings (shared with the one payload, ps5fg.c) */
@@ -395,8 +503,12 @@ int main(void) {
         if (find_game() > 0) {
             logf_("cycle %u: the game is running - waiting for it to close (frame generation arms with the game closed)\n",
                   cycle);
-            while (find_game() > 0)
+            g_mvfg_session_n = 0;
+            while (find_game() > 0) {
+                mvfg_note_session();
                 nap(2);
+            }
+            g_game_closed_at = mono_s();
             nap(2);
         }
         if (exists(GUARD)) {
@@ -408,8 +520,12 @@ int main(void) {
             pid_t pid = 0;
             while ((pid = find_game()) <= 0)
                 nap(2);
-            while (find_game() == pid)
+            g_mvfg_session_n = 0;
+            while (find_game() == pid) {
+                mvfg_note_session();
                 nap(2);
+            }
+            g_game_closed_at = mono_s();
             continue;
         }
         (void)unlink(RUN_LOG); /* this session's counters only */
@@ -455,11 +571,14 @@ int main(void) {
                              "ps5-fg-loader.txt.");
                 notify(msg);
             }
+            mvfg_watch();
             nap(1);
         }
         logf_("cycle %u: the game started (pid %d)\n", cycle, (int)pid);
         int loaded = 0, healthy = 0, off = 0;
+        g_mvfg_session_n = 0;
         while (find_game() == pid) {
+            mvfg_note_session();
             if (!loaded && file_has(LOADER_LOG, "module loader returned 0")) {
                 loaded = 1;
                 touch(GUARD);
@@ -480,6 +599,7 @@ int main(void) {
             }
             nap(2);
         }
+        g_game_closed_at = mono_s();
         /* not loaded: the reason into this log too, from the loader's report while it is still this session's (the
          * next arming moves it to LOADER_PREV) - issue #2: both reporters sent the next cycle's 6-line header. Its
          * why: line, else (no stop: e.g. still waiting for the game world) the report's last line. The loader notices
