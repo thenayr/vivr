@@ -238,8 +238,10 @@ static VkSampler g_fg_sampler = VK_NULL_HANDLE;
 static uint64_t g_fg_block_count = 0;
 static float g_fg_block_near = 0.05f, g_fg_block_vfov = 0.0f;
 
+/* out_image / out_alloc (optional): what the view's image is, for a caller that frees it */
 static VkImageView fg_image(VkDevice device, VmaAllocator allocator, uint32_t w, uint32_t h,
-                            VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT)
+                            VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT, VkImage *out_image = nullptr,
+                            VmaAllocation *out_alloc = nullptr)
 {
     VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -263,7 +265,16 @@ static VkImageView fg_image(VkDevice device, VmaAllocator allocator, uint32_t w,
     vci.format = ici.format;
     vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageView view = VK_NULL_HANDLE;
-    return vkCreateImageView(device, &vci, nullptr, &view) == VK_SUCCESS ? view : VK_NULL_HANDLE;
+    if (vkCreateImageView(device, &vci, nullptr, &view) != VK_SUCCESS)
+    {
+        vmaDestroyImage(allocator, image, alloc);
+        return VK_NULL_HANDLE;
+    }
+    if (out_image)
+        *out_image = image;
+    if (out_alloc)
+        *out_alloc = alloc;
+    return view;
 }
 
 static VkBuffer fg_buffer(VmaAllocator allocator, VkDeviceSize bytes, bool mapped, void **out_mapped)
@@ -285,10 +296,17 @@ static VkBuffer fg_buffer(VmaAllocator allocator, VkDeviceSize bytes, bool mappe
     return buffer;
 }
 
+/* fg_writer's capacity (below) and the compile-time check of a set layout's binding array against it */
+#define FG_WRITER_MAX 16u
+#define FG_LAYOUT_FITS(b)                                                                                              \
+    static_assert(sizeof(b) / sizeof((b)[0]) <= FG_WRITER_MAX, "a set layout written through fg_writer holds more "  \
+                                                               "bindings than FG_WRITER_MAX (mvfg.inc)")
+
 /* a pass: its set layout (the given descriptor types at bindings 0..n-1), the shared push-constant range, the pipeline */
 static bool fg_pass(VkDevice device, int pass, const VkDescriptorType *types, uint32_t n)
 {
     VkDescriptorSetLayoutBinding b[8] = {};
+    FG_LAYOUT_FITS(b);
     for (uint32_t i = 0; i < n; i++)
     {
         b[i].binding = i;
@@ -351,8 +369,22 @@ static bool fgc_pass(VkDevice device, int pass)
 }
 #endif
 
-/* descriptor writing: up to FG_WRITER_MAX bindings of one set (more are dropped: the arrays never overflow) */
-#define FG_WRITER_MAX 12u
+/* descriptor writing: up to FG_WRITER_MAX bindings of one set (more are dropped: the arrays never overflow). A dropped
+ * write leaves a binding the shader reads unwritten, and the driver then refuses every dispatch of that pipeline and
+ * the whole block (2026-12-08: the eye pass's 13th binding, the history state, at 12 - no eye pairs at all). The most
+ * now: the eye pass's 13 (vr.inc vr_stereo_init). Every set layout written through fg_writer checks its binding array
+ * with FG_LAYOUT_FITS at compile time; a drop at run time is logged once (ps5-worker.txt). */
+static void fg_writer_dropped(VkDescriptorSet set, uint32_t n)
+{
+    static bool s_logged = false;
+    if (s_logged)
+        return;
+    s_logged = true;
+    flog(VIVR_DIR "ps5-worker.txt",
+         "fg_writer: BINDING %u OF SET %#llx DROPPED (FG_WRITER_MAX %u) - the driver refuses this pass: raise "
+         "FG_WRITER_MAX (mvfg.inc)\n",
+         n, (unsigned long long)(uintptr_t)set, FG_WRITER_MAX);
+}
 struct fg_writer
 {
     VkWriteDescriptorSet w[FG_WRITER_MAX];
@@ -368,7 +400,7 @@ struct fg_writer
     void image(VkDescriptorType type, VkImageView view, VkSampler sampler = VK_NULL_HANDLE)
     {
         if (n >= FG_WRITER_MAX)
-            return;
+            return fg_writer_dropped(set, n);
         ii[n] = {sampler, view, VK_IMAGE_LAYOUT_GENERAL};
         w[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w[n].dstSet = set;
@@ -381,7 +413,7 @@ struct fg_writer
     void buffer(VkBuffer b, VkDeviceSize bytes, VkDeviceSize offset = 0)
     {
         if (n >= FG_WRITER_MAX)
-            return;
+            return fg_writer_dropped(set, n);
         bi[n] = {b, offset, bytes};
         w[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w[n].dstSet = set;

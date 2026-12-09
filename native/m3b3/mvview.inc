@@ -274,6 +274,12 @@ alignas(0x4000) static uint8_t g_mv_writer_stack[128u * 1024u];
  * (frame 120 k + 1): the file I/O held the worker past the next flip, its block was missed, and the misses cascaded. */
 static volatile bool g_counters_req = false;
 static void refresh_track(void); /* loop_label_inline.inc: keeps the limiter in step with the display */
+#if G6_VR
+/* vrcap.inc (included by vr.inc, after this file): the VR stereo replay capture's poll and save */
+static void vrcap_poll(void);
+static bool vrcap_saving(void);
+static void vrcap_save(void);
+#endif
 static void *mv_writer(void *arg)
 {
     (void)arg;
@@ -289,6 +295,13 @@ static void *mv_writer(void *arg)
             cal_save();
             continue;
         }
+#if G6_VR
+        if (vrcap_saving()) /* the VR stereo replay capture (vr.inc's vrcap.inc) */
+        {
+            vrcap_save();
+            continue;
+        }
+#endif
         if (__atomic_load_n(&g_mv_state, __ATOMIC_ACQUIRE) != MV_SAVING)
         {
             refresh_track();
@@ -516,6 +529,9 @@ static void mvview_poll(void)
     g_mv_flag_seen = want;
     hz_poll(); /* heat-haze reset fix: refresh its off switch (render thread never stats) and log each zeroing */
     cal_poll();
+#if G6_VR
+    vrcap_poll();
+#endif
 }
 
 /* the worker, between Record and vkEndCommandBuffer: one dispatch into this frame's chain */

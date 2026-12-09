@@ -83,7 +83,13 @@ enum
     IT_VRUIDEPTH, /* the UI in front (vrstereo.comp ui_disparity): not vr.inc VR_UI_DEPTH_OFF_FLAG */
     IT_VRIPD, /* VR 3D & head */
     IT_VRCAP,
-    IT_VRGAPS,
+    IT_VRGAPSPG,  /* -> the Gaps page (MD_GAPS_PAGE): the gap rows below */
+    IT_VRGAPS,    /* the gap fill: vr.inc VR_FILL_MIRROR_FLAG and the VR_FILL_*_FLAG trial fills (menu.inc mvr_read) */
+    IT_VRGAPEDGE, /* the gap edges' blend: vr.inc VR_FILL_EDGES_FLAG */
+    IT_VRGAPBAND, /* the gap band: vr.inc VR_FILL_BAND_FLAG */
+    IT_VRGAPAA,   /* Gap AA: vrgapaa.inc VR_FILL_AA_FLAG */
+    IT_VRGAPROWS, /* Gap rows: vrgapaa.inc VR_FILL_ROWS_FLAG */
+    IT_VRHIST,    /* the history gap fill: vrhist.inc VR_FILL_HISTORY_FLAG */
     IT_VRSIZE,
     IT_VRWIDE, /* the least field of view outside first person: VR_MIN_FOV_FLAG (vr.inc vr_cam_hook) */
     IT_VRTURN, /* the camera's turns: VR_TURN_FLAG (vr.inc vr_block_head) */
@@ -198,7 +204,8 @@ enum
     OVL_GAME,  /* bit 1: the game's own FPS counter (next launch) */
     OVL_BOTH
 };
-#define MD_PAGES 16 /* 0 main, 1 tuning, 2 game patches, 3 your XML patches, 4 VR picture, 5 VR 3D & head, 6 VR eyes, 7 graphics, 8 spawn vehicle, 9 VR head & ride, 10 VR settings, 11 VR graphics, 12 Pro settings, 13 the disclaimer, 14 VR aim, 15 peripherals */
+#define MD_PAGES 17 /* 0 main, 1 tuning, 2 game patches, 3 your XML patches, 4 VR picture, 5 VR 3D & head, 6 VR eyes, 7 graphics, 8 spawn vehicle, 9 VR head & ride, 10 VR settings, 11 VR graphics, 12 Pro settings, 13 the disclaimer, 14 VR aim, 15 peripherals, 16 VR gaps */
+#define MD_GAPS_PAGE 16
 #define MD_PERIPH_PAGE 15
 #define MD_DISC_PAGE 13
 #define MD_AIM_PAGE 14
@@ -278,8 +285,19 @@ static const md_item MD_IT[IT_COUNT] = {
      "The eyes' distance the depth is made for; FLAT is the\nTV picture in both eyes. Applies at once."},
     {"◷", "Nearest depth", 4, {"64", "96", "128", "160", "OTHER"},
      "How near things may come out of the screen (eye\npixels): lower is calmer. Applies at once."},
-    {"≈", "Gaps", 2, {"BLUR", "MIRROR"},
-     "What fills the gaps beside near things: the background\nblurred, or mirrored. Applies at once."},
+    {"≈", "Gaps", 0, {}, "What fills the gaps beside near things, its edges,\nband, history and smoothing."},
+    {"≈", "Fill", 7, {"BLUR", "MIRR", "CONW", "CONX", "CONR", "GRAD", "MIX"}, /* short: the value box (tester) */
+     "BLUR, MIRRor, or it softened: CONW cone wide, CONX\ncone XL, CONR cone rotated, GRADed, MIX 50. At once."},
+    {"≈", "Gap edges", 3, {"HARD", "SOFT", "SOFTER", "OTHER"},
+     "The gaps' ends blended into the picture beside them,\nso they show less as boxes. Applies at once."},
+    {"≈", "Gap band", 6, {"OFF", "1 PX", "2 PX", "3 PX", "4 PX", "6 PX", "OTHER"},
+     "Pixels beside an outline filled with its gap, so no\nline of edge colour is left there. Applies at once."},
+    {"≈", "Gap AA", 2, {"OFF", "ON"},
+     "The gaps' boundaries anti-aliased: no small stair\nsteps along them. Applies at once."},
+    {"≈", "Gap rows", 2, {"OFF", "ON"},
+     "A gap's boundary along a slanted edge kept slanted,\nnot in big steps. Applies at once."},
+    {"≈", "History", 2, {"OFF", "ON"},
+     "Gaps show the background seen there in earlier\nframes, where it was. More GPU time. At once."},
     {"▣", "Screen size", 3, {"90%", "100%", "110%", "OTHER"},
      "The screen against the game's field of view: 100% is\ntrue size. Applies at once."},
     {"▣", "Wide 3rd person", 4, {"OFF", "60°", "70°", "80°", "OTHER"},
@@ -609,10 +627,11 @@ static void md_build_pages(const md_state &s)
     pic[npic++] = IT_VRSCALE;
     pic[npic++] = IT_VRHUD;
     pic[npic++] = IT_VRUIDEPTH;
-    /* eight rows at most (MD_MAX_ITEMS): the rest of the head's on page 9 */
-    static const int VR3D[] = {IT_VRIPD, IT_VRCAP, IT_VRGAPS, IT_VRSIZE, IT_VRWIDE, IT_VRTURN, IT_VRHEAD, IT_VRMORE};
+    /* eight rows at most (MD_MAX_ITEMS): the rest of the head's on page 9, the gap rows on MD_GAPS_PAGE */
+    static const int VR3D[] = {IT_VRIPD, IT_VRCAP, IT_VRGAPSPG, IT_VRSIZE, IT_VRWIDE, IT_VRTURN, IT_VRHEAD, IT_VRMORE};
     /* Head dead zone stays OFF, on no page (its /data switch still works); Bike eye height is on VR settings */
     static const int RIDE[] = {IT_VRRAW, IT_VRFP, IT_VRMOVE, IT_VRTILT};
+    static const int GAPS[] = {IT_VRGAPS, IT_VRGAPEDGE, IT_VRGAPBAND, IT_VRHIST, IT_VRGAPAA, IT_VRGAPROWS};
     static const int PERIPH[] = {IT_WHRUMBLE, IT_WHSPRING, IT_WHDEAD, IT_WHPUSH, IT_WHWIN};
     /* STATIONARY foveation: no eye tracking, so no gaze rows */
     int eyes[4], neyes = 0;
@@ -633,6 +652,7 @@ static void md_build_pages(const md_state &s)
     static const int SPAWN[] = {IT_FLY, IT_SPAWNHELI, IT_SPAWNPLANE, IT_SPAWNCAR, IT_SPAWNBIKE};
     md_page_set(8, SPAWN, (int)(sizeof(SPAWN) / sizeof(SPAWN[0])), s);
     md_page_set(9, RIDE, (int)(sizeof(RIDE) / sizeof(RIDE[0])), s);
+    md_page_set(MD_GAPS_PAGE, GAPS, (int)(sizeof(GAPS) / sizeof(GAPS[0])), s);
     md_page_set(MD_PERIPH_PAGE, PERIPH, (int)(sizeof(PERIPH) / sizeof(PERIPH[0])), s);
     md_page_set(10, vrs, nvrs, s);
     md_page_set(11, vgfx, nvg, s);
@@ -998,7 +1018,8 @@ static void md_render(uint16_t *cv, const md_view &v)
     const float L = MD_L;
     md_text(cv, MF_TITLE, L, MD_INSET + 34, "VIVR", MD_WHITE, 3.f, MD_TITLE_GRAD);
     md_text(cv, MF_SUB, L + 2, MD_INSET + 136,
-            v.page == MD_AIM_PAGE ? "VR AIM"
+            v.page == MD_GAPS_PAGE ? "VR GAPS"
+            : v.page == MD_AIM_PAGE ? "VR AIM"
             : v.page == MD_PERIPH_PAGE ? "PERIPHERALS"
             : v.page == MD_DISC_PAGE ? "DISCLAIMER"
             : v.page == 12 ? "PRO SETTINGS"

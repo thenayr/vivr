@@ -26,7 +26,9 @@ more). This is depth-based ("Z-buffer") stereo.
 - **Cost:** no second render, so stereo is cheap. That GPU time goes to frame generation and the 90 Hz output.
 - **Real depth:** the depth is the game's, not an estimate. 3D strength sets the eye separation (45–72 mm, or FLAT).
 - **Gaps:** each eye should see a little behind the edges of near objects, but one camera never drew it. The Gaps
-  setting fills those areas (BLUR, or MIRROR from the nearby background). It shows most on close objects.
+  setting fills those areas (BLUR, MIRROR from the nearby background, or a trial fill that softens the mirror: cone
+  wide, cone XL, cone spiral, graded, mix), and Gap edges blends the gaps' ends into the picture beside them (HARD,
+  SOFT, SOFTER). It shows most on close objects.
 - **Things without depth:** effects that don't write depth (glass, smoke, particles, some reflections) sit at the depth
   of whatever is behind them *(how the method works; not checked case by case in this game)*.
 - **One viewpoint:** reflections, specular highlights and shadows are identical in both eyes, so they look flatter than

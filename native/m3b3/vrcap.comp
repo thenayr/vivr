@@ -1,0 +1,77 @@
+#version 450
+// vrcap.comp - the VR stereo replay capture (vrcap.inc; native/tools/replay/README.md "VR stereo"). One dispatch after
+// a real frame's eye pair (vr.inc vr_record_pair, gen < 0) copies, bit for bit, what that pair's eye pass
+// (vrstereo.comp) read into one host-visible buffer:
+//   words 0 .. 63     the header: [0] the block's seq (vrcap.inc checks it: this block's chain ran), [1] [2] the frame
+//                     image's size (textureSize), [3] the pair's fovea word (land's last word, phase 0's copy),
+//                     [4] the generator's HUD answer (tags[3], binding 8)
+//   then W4 x H4      the 4K frame (binding 0), RGBA8 words as stored (10-bit frames: their packed 2:10:10:10 words)
+//   then rw x rh x 2  the generator's dilated depth (binding 1, rgba16f: B's motion .xy, depth .z, valid .w), half2 pairs
+//   then rw x rh      its steadied depth (binding 2, r32f), float bits
+//   then rw x rh x 2  B's snapshot (binding 3, mvfg_classic.comp PASS 0's ring slot: the game's motion half2, depth bits)
+// and with pc.eye_n, the pair's eye texture (binding 5, slot words from pc.eye_base) into binding 7.
+// pc.parts picks what is copied (vrcap.inc, the switch file's words): 1 the frame, 2 the dilated and steadied depth,
+// 4 the snapshot, 8 the eye texture; the header always.
+// A thread per word index i (the grid is 4096 threads wide).
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint W4 = 3840u, H4 = 2160u, HDR = 64u, MAX_RW = 2560u, GRID_W = 4096u;
+
+layout(push_constant) uniform PC
+{
+    uint seq;
+    uint rw, rh;    // the render size the generator ran at
+    uint snap_base; // B's ring slot, in texels (slot x 2560 x 1440)
+    uint land_last; // the fovea word's index in land (2 x eye_w x eye_h)
+    uint eye_base;  // the pair's eye texture in binding 5, in words
+    uint eye_n;     // its words; 0: not copied
+    uint parts;     // what is copied: 1 frame, 2 depth, 4 snapshot, 8 eye texture
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D dil;
+layout(set = 0, binding = 2, r32f) uniform readonly image2D stabz;
+layout(std430, set = 0, binding = 3) readonly buffer Snap { uvec2 px[]; } snap;
+layout(std430, set = 0, binding = 4) readonly buffer Land { uint v[]; } land;
+layout(std430, set = 0, binding = 5) readonly buffer Eye { uint w[]; } eye;
+layout(std430, set = 0, binding = 6) writeonly buffer Out { uint w[]; } o;
+layout(std430, set = 0, binding = 7) writeonly buffer OutEye { uint w[]; } oe;
+layout(std430, set = 0, binding = 8) readonly buffer Tags { uint tag[4]; } tags;
+
+void main()
+{
+    const uint i = gl_GlobalInvocationID.y * GRID_W + gl_GlobalInvocationID.x;
+    if ((pc.parts & 1u) != 0u && i < W4 * H4)
+        o.w[HDR + i] = packUnorm4x8(texelFetch(src, ivec2(int(i % W4), int(i / W4)), 0));
+    const uint rn = pc.rw * pc.rh;
+    if (i < rn)
+    {
+        const ivec2 r = ivec2(int(i % pc.rw), int(i / pc.rw));
+        const uint b = HDR + W4 * H4;
+        if ((pc.parts & 2u) != 0u)
+        {
+            const vec4 d = imageLoad(dil, r);
+            o.w[b + 2u * i] = packHalf2x16(d.xy);
+            o.w[b + 2u * i + 1u] = packHalf2x16(d.zw);
+            o.w[b + 2u * rn + i] = floatBitsToUint(imageLoad(stabz, r).x);
+        }
+        if ((pc.parts & 4u) != 0u)
+        {
+            const uvec2 s = snap.px[pc.snap_base + uint(r.y) * MAX_RW + uint(r.x)];
+            o.w[b + 3u * rn + 2u * i] = s.x;
+            o.w[b + 3u * rn + 2u * i + 1u] = s.y;
+        }
+    }
+    if ((pc.parts & 8u) != 0u && i < pc.eye_n)
+        oe.w[i] = eye.w[pc.eye_base + i];
+    if (i == 0u)
+    {
+        const ivec2 ts = textureSize(src, 0);
+        o.w[1] = uint(ts.x);
+        o.w[2] = uint(ts.y);
+        o.w[3] = land.v[pc.land_last];
+        o.w[4] = tags.tag[3];
+        o.w[0] = pc.seq;
+    }
+}

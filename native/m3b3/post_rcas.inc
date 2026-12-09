@@ -76,6 +76,7 @@ static VkDescriptorSet g_post_set_copy[3][2][2] = {}; /* ... and back */
 static bool post_create_pass(VkDevice device, int pass, const VkDescriptorType *types, uint32_t n)
 {
     VkDescriptorSetLayoutBinding b[4] = {};
+    FG_LAYOUT_FITS(b);
     for (uint32_t i = 0; i < n; i++)
     {
         b[i].binding = i;

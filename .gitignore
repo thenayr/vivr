@@ -20,6 +20,7 @@ native/one/tester-obj-*/
 native/one/v60/
 # gen_vrstereo_spv_h.sh's work directory (removed on exit; one was committed in b6cca1e)
 native/m3b3/.vrstereo-spv.*/
+native/m3b3/.vrcap-spv.*/
 # packages (shared by hand, not from here)
 *.zip
 # local
@@ -72,3 +73,4 @@ __pycache__/
 /fsr3_v4_session_handoff.md
 # vr-enable's SQLite, fetched and checked by native/vr-enable/build.sh
 /native/vr-enable/.sqlite/
+native/tools/replay/build/

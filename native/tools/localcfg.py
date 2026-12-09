@@ -4,10 +4,11 @@ local.example.json to local.json and fill it in):
   host          PS5_HOST       the console's IP address
   eboot         PS5_EBOOT      the decrypted eboot.elf the eboot_* tools read
   lossless_dll  LOSSLESS_DLL   your Lossless.dll
+  ftp_port      PS5_FTP_PORT   the console's FTP server port (replay/replay.py capture; default 2120 there)
 """
 import json, os, sys
 
-_ENV = {"host": "PS5_HOST", "eboot": "PS5_EBOOT", "lossless_dll": "LOSSLESS_DLL"}
+_ENV = {"host": "PS5_HOST", "eboot": "PS5_EBOOT", "lossless_dll": "LOSSLESS_DLL", "ftp_port": "PS5_FTP_PORT"}
 _FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "local.json")
 
 

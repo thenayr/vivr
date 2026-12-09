@@ -672,12 +672,32 @@ static void game_fps_read(void)
         g_game_fps = 0, g_game_fps_why = "a frame-rate patch (UNLOCKED / FULL / the PS Patch System's): the game "
                                          "measures its frame time - any rate is its speed";
 }
-/* how many vblanks one game frame needs (0 = no need): a 2 % margin keeps 40 fps at 119.88 Hz three vblanks */
+/* a TV's refresh: the nearest of the rates a screen runs at, within 1.5 % (0 = none). One reading counted the headset
+ * port's vblanks too while its output was starting (console 2026-12-10: 4.608 ms = 217 Hz, about 120 + 90; the
+ * limiter's period came out 13.8 ms, the present thread gave a 30 fps game 20 ms to take each block, and the headset
+ * got 18 eye pairs in 3 minutes). The nearest, not the first: 119.88 and 120 are each within 1.5 % of the other */
+static double refresh_known(double hz)
+{
+    static const double TV[] = {50.0, 59.94, 60.0, 100.0, 119.88, 120.0};
+    double best = 0.0, off = 0.0;
+    for (double r : TV)
+    {
+        const double d = hz > r ? hz - r : r - hz;
+        if (d < r * 0.015 && (best == 0.0 || d < off))
+            best = r, off = d;
+    }
+    return best;
+}
+/* how many vblanks one game frame needs (0 = no need): a 2 % margin keeps 40 fps at 119.88 Hz three vblanks. Counted
+ * from the screen's known rate when the reading is near one: the margin covers only 0.67 % of reading error at 40 fps
+ * on 120 Hz, and a reading refresh_known accepts can be 1.5 % off (worked out, not seen: a 121 Hz reading counted 4,
+ * the game held at 30 until the tracker's next reading 20 s later; tests/refresh_vblanks_test.cpp) */
 static uint64_t game_vblanks(uint64_t vb)
 {
     if (!g_game_fps || !vb)
         return 0;
-    const double need = (double)g_tsc_hz / (double)g_game_fps / (double)vb - 0.02;
+    const double hz = (double)g_tsc_hz / (double)vb, known = refresh_known(hz);
+    const double need = (known > 0.0 ? known : hz) / (double)g_game_fps - 0.02;
     uint64_t k = need > 0.0 ? (uint64_t)need : 0;
     if ((double)k < need)
         k++;
@@ -705,28 +725,17 @@ static uint64_t limiter_period(uint32_t gens, uint64_t vb)
 {
     return vr_low_tv() ? period_for(1u, vb) : period_for(gens, vb);
 }
-/* a TV's refresh, within 1.5 %: one reading counted the headset port's vblanks too while its output was starting
- * (console 2026-12-10: 4.608 ms = 217 Hz, about 120 + 90; the limiter's period came out 13.8 ms, the present thread
- * gave a 30 fps game 20 ms to take each block, and the headset got 18 eye pairs in 3 minutes) */
-static bool refresh_plausible(double hz)
-{
-    static const double TV[] = {50.0, 59.94, 60.0, 100.0, 119.88, 120.0};
-    for (double r : TV)
-        if (hz > r * 0.985 && hz < r * 1.015)
-            return true;
-    return false;
-}
 static void measure_refresh(int32_t handle)
 {
     int32_t rc = 0;
     uint64_t vb = fit_vblank(handle, 240, &rc);
-    for (int t = 0; t < 2 && rc == 0 && vb && !refresh_plausible((double)g_tsc_hz / (double)vb); t++)
+    for (int t = 0; t < 2 && rc == 0 && vb && refresh_known((double)g_tsc_hz / (double)vb) == 0.0; t++)
     {
         flog(VIVR_DIR "ps5-worker.txt", "refresh: %.2f Hz is no TV's rate (another display's vblanks counted?) - measured "
              "again\n", (double)g_tsc_hz / (double)vb);
         vb = fit_vblank(handle, 240, &rc);
     }
-    if (rc == 0 && vb && !refresh_plausible((double)g_tsc_hz / (double)vb))
+    if (rc == 0 && vb && refresh_known((double)g_tsc_hz / (double)vb) == 0.0)
     {
         const double got = (double)g_tsc_hz / (double)vb, use = got >= 90.0 ? 120.0 : 60.0;
         vb = (uint64_t)((double)g_tsc_hz / use);
@@ -1837,6 +1846,8 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         {
             stereo = true;
             uint32_t gi = 0;
+            if (!g_vr_freeze)
+                vrhist_record(cmd, seq); /* the history fill's pass, while switched on (vrhist.inc) */
             /* frozen (vr.inc VR_FREEZE_FLAG): a headset block without pairs - none queued, no slot written - so the VR
              * thread keeps showing the last pair with its own pose */
             for (uint32_t i = 0; i < plan.n && !g_vr_freeze; i++)

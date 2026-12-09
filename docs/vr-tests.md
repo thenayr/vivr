@@ -376,3 +376,50 @@ half of the CPU path's late flips. The beach is light: QUALITY fitted there with
 yet about the club, where BALANCED already left ~1 ms of the frame. The hand-in stayed at ~27.5 ms with the larger
 resolution and the Pro tier, so it follows the game's frame pacing more than its GPU time [INFERENCE]; the
 still-on-GPU share and game gaps are the measures of GPU load.
+
+## 2026-12-08: stereo-tidy's eye shader vs the one before it (perf-ab build)
+
+**Setup.** Test build `perf-ab` (`d841cee`, not for release) carries both eye shaders: the SPIR-V committed at
+`0cfc80e` (OLD) and stereo-tidy's (NEW, `05766c5`: the fovea read from phase 0's snapshot, the 16-tap hole blur
+weighted instead of a branch per tap, the mirror fetched once). The live switch `/data/vivr/ps5-fg-vr-ab-oldst` picks
+the pipeline per block; CPU side, bindings and dispatches are the same. `/tmp/perfab-run.sh` (not in the repo) toggled
+A B A B A B, 20 s windows, 4 s settle, nothing shown in the headset. PS5 Pro, PSSR 45 %, foveation default, timing
+log on. The headset lay on a table (nobody wearing it): flips stayed at 90.9 a second, so that works for GPU timing.
+
+| Shader | Warp (phases 1 + 3) | Marks (phase 0) | First to last stamp |
+|---|---|---|---|
+| OLD, 3 windows | 2.661 ms (spread 0.002) | 0.945 | 5.856 (spread 0.010) |
+| NEW, 3 windows | 2.691 ms (spread 0.003) | 0.949 | 5.887 (spread 0.003) |
+
+**What it shows.** NEW is 0.03 ms a block slower, in every window, beyond the spread between repeats: 05766c5 is not
+a speed-up. The likely cost is the weighted blur doing all 16 taps where the branch skipped some; the fovea snapshot
+fixes a read race between phases and is kept for that. Not split further: a fills-only A/B would separate the two if
+optimisations are looked at again.
+
+## 2026-12-08: the history gap fill in the headset (gapfill-hist2 build)
+
+**Setup.** Test build `gapfill-hist2` (history-port + `6442688`), PS5 Pro, PSSR 45 %, fill CONW (cone-wide), Gap edges
+HARD unless noted. A pole and a stop sign about 1 m away; the tester walked (fast) sideways past them. Each question
+was shown in the headset and answered YES / NO (L1 + R1 + ✕ / ◯).
+
+| Step | Setting | Question | Answer |
+|---|---|---|---|
+| 1 | history OFF | (baseline walk) | - |
+| 2 | history ON | better than step 1? | YES |
+| 3 | history OFF, not said (blind) | better than step 2? | NO |
+| 4 | history ON + Gap edges SOFT (4 px) | better than step 2 (HARD)? | NO |
+
+While walking with history on, the VR log's `history:` line said 50-80 % of hole pixels covered, 0 resets (2 in over a
+minute).
+
+**Timing.** Standing still, nothing shown in the headset, 20 s windows ON / OFF / ON:
+
+| History | Whole block | Marks stage | Warp | Flips | Game overruns |
+|---|---|---|---|---|---|
+| ON | 6.19 ms | 0.92 ms | 2.98 ms | 91/s | 0-1 |
+| OFF | 5.72 ms | 0.50 ms | 2.94 ms | 91/s | 0-1 |
+| ON | 6.19 ms | 0.92 ms | 2.98 ms | 91/s | 0-1 |
+
+**What it shows.** The history costs about 0.45 ms a block; its pass runs in the marks stage. Standing still, this build
+covered 33-45 % of hole pixels: the jitter's speckle ("raindrops"), fixed later on edge-band (the console log of
+2026-12-09 showed 1-5 %). The Gap band, Gap AA and Gap rows (edgeband2 and later builds) were not timed on the console.

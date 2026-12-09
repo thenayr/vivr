@@ -170,6 +170,7 @@ static VkBuffer fsr3_buffer(VmaAllocator allocator, VkDeviceSize bytes, bool map
 static bool fsr3_pass(VkDevice device, int pass, const VkDescriptorType *types, uint32_t n)
 {
     VkDescriptorSetLayoutBinding b[10] = {};
+    FG_LAYOUT_FITS(b);
     for (uint32_t i = 0; i < n; i++)
     {
         b[i].binding = i;

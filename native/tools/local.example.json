@@ -1,5 +1,6 @@
 {
   "host": "<console-ip>",
   "eboot": "<path to the decrypted eboot.elf>",
-  "lossless_dll": "<path to your Lossless.dll>"
+  "lossless_dll": "<path to your Lossless.dll>",
+  "ftp_port": 2120
 }

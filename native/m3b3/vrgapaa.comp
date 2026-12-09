@@ -1,0 +1,177 @@
+#version 450
+// vrgapaa.comp - the gaps' ends smoothed in the eye images (docs/vr-gapfill.md "Gap AA and Gap rows"; vrgapaa.inc runs
+// it after each eye pair's phases 1 and 3 while Gap AA or Gap rows is on). gen_vrgapaa_spv_h.sh -> vrgapaa_spv.h.
+//
+// The tester (headset, 2026-12-08): the gap fills and the Gap band have stair steps along their boundary.
+//  - small ones, 1-3 eye px: the gap is found from the depth at render resolution (1728x972 at PSSR 45 %), and a
+//    depth texel is 2-3 eye px wide in the middle of a lens-matched eye image and ~2 eye rows tall;
+//  - big ones, ~20-50 eye rows tall, along slanted edges: a nearly upright edge (a pole, a fence post, a palm trunk)
+//    moves one depth texel sideways every ~22 texel rows (spot5's fence: the same 22-23 row runs in the dilated depth
+//    and the steadied depth, so it is the texel grid, not the steadying), and every eye row finds its gap from that
+//    grid on its own: the gap's ends jump 2-3 eye px every 40-50 rows.
+// vrstereo.comp marks every gap pixel (gap_mark: one bit a pixel, land's tail); here each run of gap pixels along an
+// eye row gets its two ends moved to the mean of the matching ends in the rows around it (a tent over +-3 rows, or
+// with Gap rows +-24, every 2nd), each at most END_R eye px: a slanted edge's ends lie on a slanted line. Gap AA
+// (eye_geom bit 27) then draws a pixel the moved end crosses as the share of it on each side (the fill's colour and
+// the real picture's), else each pixel goes to the side its centre is on. Only pixels within END_R of an end change;
+// the rest of the picture keeps its sharpness.
+//  - Colours: a pixel that changes side takes the nearest pixel of the side it joins along its row (the fill's end
+//    pixel, or the last real pixel before the gap).
+//  - Race-free: a thread per mask word, which works the runs starting in it; a run's thread reads and writes only its
+//    own row within END_R of its ends, and leaves an end alone where another run's end is within 2 END_R (their
+//    pixels could be both's), so no pixel is written by two threads or read after another thread wrote it.
+//  - pc.flags bit 0: clear the marks instead (after the smoothing, and once before the first pair with marks).
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PC
+{
+    uint slot;     // the eye texture's slot in the eye buffer
+    uint eye_geom; // vrstereo.comp's: bits 0-9 eye_w/32, 10-19 eye_h/8, 20-26 guard/32; 27 Gap AA, 28 Gap rows
+    uint flags;    // bit 0: clear the marks; bit 2: the eye layer is 2:10:10:10 UNORM (vrstereo.comp's flags bit 2)
+} pc;
+
+layout(std430, set = 0, binding = 0) buffer Eye { uint w[]; } eye;   // vrstereo.comp's binding 2
+layout(std430, set = 0, binding = 1) buffer Land { uint v[]; } land; // vrstereo.comp's binding 4: the marks in its tail
+
+const int END_R = 4; // an end moves at most this many eye px
+
+uint ew() { return (pc.eye_geom & 0x3ffu) * 32u; }
+uint eh() { return ((pc.eye_geom >> 10) & 0x3ffu) * 8u; }
+uint gw() { return ((pc.eye_geom >> 20) & 0x7fu) * 32u; }
+uint wpr() { return ew() / 16u; }                       // mask words a row (both eyes)
+uint mask_base() { return 2u * ew() * eh() + 64u; }     // vrstereo.comp gap_mask_base
+
+// the mask word wi of row y, 0 outside the eye [lo, hi) (word aligned: eye_w is a multiple of 32)
+uint mw(int y, int wi, int lo, int hi)
+{
+    return wi >= (lo >> 5) && wi < (hi >> 5) ? land.v[mask_base() + uint(y) * wpr() + uint(wi)] : 0u;
+}
+// 32 marks from pixel x0 of row y (bit i: pixel x0 + i), 0 outside the eye and the rows
+uint bits32(int y, int x0, int lo, int hi)
+{
+    if (y < 0 || y >= int(eh()))
+        return 0u;
+    const int wi = x0 >> 5, sh = x0 & 31;
+    const uint a = mw(y, wi, lo, hi);
+    return sh == 0 ? a : (a >> uint(sh)) | (mw(y, wi + 1, lo, hi) << uint(32 - sh));
+}
+
+// the eye texture's word of pixel x (both eyes side by side), row y
+uint px_index(int x, int y)
+{
+    return pc.slot * (2u * ew() + 3u * gw()) * eh() + uint(y) * (2u * ew() + 3u * gw()) +
+           (uint(x) < ew() ? 1u : 2u) * gw() + uint(x);
+}
+vec4 unpack_px(uint w)
+{
+    if ((pc.flags & 4u) == 0u)
+        return unpackUnorm4x8(w);
+    return vec4(float(w & 1023u), float((w >> 10u) & 1023u), float((w >> 20u) & 1023u), float(w >> 30u) * 341.0) / 1023.0;
+}
+uint pack_px(vec4 c)
+{
+    if ((pc.flags & 4u) == 0u)
+        return packUnorm4x8(c);
+    const uvec3 q = uvec3(round(clamp(c.rgb, 0.0, 1.0) * 1023.0));
+    return q.r | (q.g << 10u) | (q.b << 20u) | (3u << 30u);
+}
+
+// the end at pixel p of row y (a start: rise, else an end, exclusive) as the tent-weighted mean of the nearest same
+// kind of end within END_R in the rows y - k .. y + k (step dj); rows with none there do not count
+float smooth_end(int y, int p, bool rise, int lo, int hi, int k, int dj)
+{
+    float sum = 0.0, n = 0.0;
+    [[dont_unroll]] for (int j = -k; j <= k; j += dj)
+    {
+        const uint b1 = bits32(y + j, p - 16, lo, hi), b0 = bits32(y + j, p - 17, lo, hi);
+        const uint t = rise ? b1 & ~b0 : ~b1 & b0; // bit i: such an end at pixel p - 16 + i
+        int d = 99;
+        for (int r = 0; r <= END_R && d == 99; ++r)
+            d = ((t >> uint(16 + r)) & 1u) != 0u ? r : ((t >> uint(16 - r)) & 1u) != 0u ? -r : 99;
+        if (d != 99)
+        {
+            const float wt = float(k + 1 - abs(j));
+            sum += wt * float(p + d);
+            n += wt;
+        }
+    }
+    return n > 0.0 ? sum / n : float(p);
+}
+
+// the run of gap pixels [s, e) of row y in the eye [lo, hi)
+void run(int s, int y, int lo, int hi)
+{
+    int e = s;
+    bool closed = false;
+    for (int i = 0; i < 16 && !closed; ++i)
+    {
+        const uint b = ~bits32(y, e, lo, hi);
+        if (b != 0u)
+        {
+            e += findLSB(b);
+            closed = true;
+        }
+        else
+            e += 32;
+    }
+    e = min(e, hi);
+    // an end moves unless it is the eye's edge, or another run's end is within 2 END_R (pixel s - 1 and e are not gap)
+    const uint near_mask = (1u << uint(2 * END_R - 1)) - 1u;
+    const bool la = s > lo && (bits32(y, s - 2 * END_R, lo, hi) & near_mask) == 0u;
+    const bool ra = closed && e < hi && (bits32(y, e + 1, lo, hi) & near_mask) == 0u;
+    if (!la && !ra)
+        return;
+    const bool rows = (pc.eye_geom & 0x10000000u) != 0u, soft = (pc.eye_geom & 0x08000000u) != 0u;
+    const int k = rows ? 24 : 3, dj = rows ? 2 : 1;
+    const float sm = la ? clamp(smooth_end(y, s, true, lo, hi, k, dj), float(s - END_R), float(s + END_R)) : float(s);
+    const float em = ra ? clamp(smooth_end(y, e, false, lo, hi, k, dj), float(e - END_R), float(e + END_R)) : float(e);
+    // the pixels a changed side takes its colour from, read before anything is written
+    const vec4 lr = unpack_px(eye.w[px_index(max(s - 1, lo), y)]), lf = unpack_px(eye.w[px_index(s, y)]);
+    const vec4 rf = unpack_px(eye.w[px_index(e - 1, y)]), rr = unpack_px(eye.w[px_index(min(e, hi - 1), y)]);
+    const int a0 = la ? max(s - END_R, lo) : s, a1 = la ? min(s + END_R, hi) : s; // the start's pixels [a0, a1)
+    const int b0 = ra ? max(e - END_R, lo) : e, b1 = ra ? min(e + END_R, hi) : e; // the end's [b0, b1)
+    for (int x = a0; x < max(a1, b1); ++x)
+    {
+        if (x >= a1 && x < b0)
+        {
+            x = b0 - 1; // the run's middle stays
+            continue;
+        }
+        const bool gap = x >= s && x < e;
+        const float cov = soft ? clamp(min(float(x + 1), em) - max(float(x), sm), 0.0, 1.0)
+                               : (float(x) + 0.5 >= sm && float(x) + 0.5 < em ? 1.0 : 0.0);
+        if (cov == (gap ? 1.0 : 0.0))
+            continue;
+        const uint i = px_index(x, y);
+        const vec4 c = unpack_px(eye.w[i]);
+        const vec4 real = gap ? (x - s <= e - 1 - x ? lr : rr) : c;
+        const vec4 fill = gap ? c : x < s ? lf : rf;
+        eye.w[i] = pack_px(mix(real, fill, cov));
+    }
+}
+
+void main()
+{
+    const uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= wpr() || g.y >= eh())
+        return;
+    const uint mi = mask_base() + g.y * wpr() + g.x;
+    if ((pc.flags & 1u) != 0u)
+    {
+        land.v[mi] = 0u;
+        return;
+    }
+    const uint w = land.v[mi];
+    if (w == 0u)
+        return;
+    const int x0 = int(g.x) * 32, lo = x0 < int(ew()) ? 0 : int(ew()), hi = lo + int(ew());
+    const uint prev = x0 > lo ? land.v[mi - 1u] >> 31u : 0u;
+    uint starts = w & ~((w << 1u) | prev);
+    while (starts != 0u)
+    {
+        const int i = findLSB(starts);
+        starts &= starts - 1u;
+        run(x0 + i, int(g.y), lo, hi);
+    }
+}

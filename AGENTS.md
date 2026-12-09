@@ -186,6 +186,9 @@ Log lines are written as sentences on purpose: grep them for the quoted text abo
   noise). Upstream changes that could buy VR frame time, with a test plan: `docs/upstream-v09-frame-time.md`. A/B
   tests run with the owner in the headset (method, what the logs miss, results): `docs/vr-tests.md`. How each game
   patch was found, the game addresses learned on the way, and the dead ends: `docs/game-patches.md`.
+- The eye pass (`vrstereo.comp`) runs on the PC on eye pairs captured on the console: `native/tools/replay/README.md`
+  (capture with the tester, replay, score fills). The gap fills, their scores and switches (all off by default, menu
+  VR 3D & head > Gaps): `docs/vr-gapfill.md`.
 
 ## Upstream
 

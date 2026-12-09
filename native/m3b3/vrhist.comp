@@ -1,0 +1,199 @@
+#version 450
+// vrhist.comp - the background history for the history gap fill (vrhist.inc; docs/vr-gapfill.md "History fill",
+// prototyped on the replay 2026-12-08). One dispatch per block before its eye pairs, while
+// /data/vivr/ps5-fg-vr-fill-history exists; vrstereo.comp (pc.phase bit 2) fills a gap from it.
+//
+// The history is a picture of the background in the game frame's own space, one texel per render texel, in one RG32UI
+// image of two halves stacked (rows 0 .. half_h - 1, then half_h ..): block seq writes half seq & 1 and reads the
+// other, the last block's. Per texel, on the depth the eye pass warps with (the dilated one, or the steadied one):
+//  - the far surface here: the frame itself (age 0);
+//  - beside a nearer texel (2 across or along): not this frame's colour. The frame's edge pixels carry the nearer
+//    surface's colour (anti-aliasing, TAA, a depth edge a texel off the colour's); kept as background they came back
+//    as a flickering halo in thin gaps (replay 2026-12-08, spot1: 2.76 against cone-xl's 2.31). The colour edge
+//    reaches 1-2 texels past the depth's step (replay 2026-12-08, docs/vr-gapfill.md "Gap band"): 1 texel left the
+//    jitter's speckle (below) as it was. What was kept there before stays (one frame older);
+//  - stable: how many frames in a row (0 .. 15) it has been the far surface here, with the same depth at the point
+//    its motion came from. The jitter moves the steadied depth's steps by a texel or more from frame to frame (from
+//    a texel inside the colour edge to 3 past it), so texels in that band are background one frame and covered the
+//    next: written then kept as covered, they were "raindrops" in every gap standing still (tester 2026-12-08: the
+//    history covered 33-45 % of gap pixels with nothing moving). A covered texel takes a visible one only once it
+//    was background STABLE frames in a row;
+//  - covered by a nearer surface whose gap can reach it (a farther texel along the row within half the disparity
+//    step): the last history at this point of the background, moved with that farther texel's motion (the
+//    background's, not the near object's), bilinear over the texels that held something farther, one frame older;
+//    nothing past HIST_AGE frames.
+// Word x: the colour, 10:10:10 unorm (the frame's 10-bit HDR values exactly); word y: the reversed-Z depth's float
+// bits with the low 12 bits: 0-7 the age (255 = nothing), 8-11 how stable (age 0 only).
+// It starts again (nothing kept) when the motion from the last frame is not there: B's snapshot tag not exactly seq
+// (a camera cut: | CUT, a menu: | STALE, or not snapshotted - mvfg_classic.comp PASS 0), the other half not written by
+// block seq - 1 (a block skipped or not run), another render size, or pc.flags bit 2 (vrhist.inc: just switched on,
+// paused). st.w: [0] [1] the seq that wrote half 0 / 1, [2] [3] its render size (rw | rh << 16), [4] resets; [5] [6]
+// vrstereo.comp's sampled gap pixels and those the history covered (the periodic log).
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint SRC_W = 3840u, SRC_H = 2160u, MAX_RW = 2560u, MAX_RH = 1440u, CUT_STALE = 0xc0000000u;
+const float HIST_AGE = 30.0; // frames (1 s at 30): every frame resamples the history; vrstereo.comp's HIST_AGE
+const uint STABLE = 3u;      // frames in a row as the far surface before a texel's colour may be kept (above)
+const uint ZMASK = ~4095u;   // word y's depth bits
+
+layout(push_constant) uniform PC
+{
+    uint seq;      // the block (B's frame)
+    uint rw, rh;   // render size
+    uint half_h;   // rows per half of the history image
+    float sx, sy;  // 4K px per render px
+    float near_z;  // metres
+    float k;       // eye px x metres: disparity = k / z (vrstereo.comp pc.k)
+    float cap;     // largest disparity, eye px
+    float e2s;     // 4K px per eye px (3840 / eye_w)
+    uint flags;    // bit 0: the frame holds packed 2:10:10:10 words (HDR); bit 1: the eye pass's depth is the steadied
+                   // one (vrstereo.comp pc.stab bit 0); bit 2: start again
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(std430, set = 0, binding = 1) readonly buffer Snap { uvec2 px[]; } snap; // mvfg_classic.comp PASS 0's ring
+layout(std430, set = 0, binding = 2) readonly buffer Tags { uint tag[4]; } tags;
+layout(std430, set = 0, binding = 3) buffer State { uint w[8]; } st;
+layout(set = 0, binding = 4, rg32ui) uniform uimage2D hist;
+layout(set = 0, binding = 5, rgba16f) uniform readonly image2D dep; // the eye pass's binding 1 (.z depth, .w valid)
+layout(set = 0, binding = 6, r32f) uniform readonly image2D stabz;  // its binding 5
+
+// vrstereo.comp's fetch / frame_at (the HDR words unpacked)
+vec4 fetch(ivec2 p)
+{
+    const vec4 b = texelFetch(src, clamp(p, ivec2(0), ivec2(int(SRC_W) - 1, int(SRC_H) - 1)), 0);
+    if ((pc.flags & 1u) == 0u)
+        return b;
+    const uvec4 u = uvec4(b * 255.0 + 0.5);
+    const uint w = u.r | (u.g << 8u) | (u.b << 16u) | (u.a << 24u);
+    return vec4(float(w & 1023u), float((w >> 10u) & 1023u), float((w >> 20u) & 1023u), 1.0) / 1023.0;
+}
+vec3 frame_at(vec2 q)
+{
+    if ((pc.flags & 1u) == 0u)
+        return textureLod(src, q / vec2(textureSize(src, 0)), 0.0).rgb;
+    const vec2 g = q - 0.5;
+    const ivec2 i = ivec2(floor(g));
+    const vec2 f = g - vec2(i);
+    return mix(mix(fetch(i), fetch(i + ivec2(1, 0)), f.x), mix(fetch(i + ivec2(0, 1)), fetch(i + ivec2(1, 1)), f.x), f.y).rgb;
+}
+float disp(float d) { return d > 0.0 ? min(pc.k * d / pc.near_z, pc.cap) : 0.0; }
+// the eye pass's depth at render texel r (vrstereo.comp depth_at for the real frame)
+float depth_at(ivec2 r)
+{
+    r = clamp(r, ivec2(0), ivec2(int(pc.rw) - 1, int(pc.rh) - 1));
+    const vec4 v = imageLoad(dep, r);
+    if (v.w < 0.5 || v.z <= 0.0)
+        return 0.0;
+    return (pc.flags & 2u) != 0u ? imageLoad(stabz, r).x : v.z;
+}
+float disp_at(ivec2 r) { return disp(depth_at(r)); }
+uvec2 nothing() { return uvec2(0u, 255u); }
+
+void main()
+{
+    const ivec2 r = ivec2(gl_GlobalInvocationID.xy);
+    const uint p = pc.seq & 1u, q = p ^ 1u, size = pc.rw | (pc.rh << 16u);
+    const bool reset = (pc.flags & 4u) != 0u || tags.tag[pc.seq % 3u] != pc.seq || st.w[q] != pc.seq - 1u ||
+                       st.w[2u + q] != size;
+    if (r == ivec2(0))
+    { // the other half's words are read above, by every thread: these are this half's
+        st.w[p] = pc.seq;
+        st.w[2u + p] = size;
+        if (reset)
+            st.w[4]++;
+    }
+    if (r.x >= int(pc.rw) || r.y >= int(pc.rh))
+        return;
+    const ivec2 o = ivec2(0, int(p * pc.half_h));
+    const float pd = disp_at(r);
+    // the farthest surface along the row whose gap can reach this texel: a step of disparity D opens a gap of up to
+    // D / 2 eye px beside the edge (each eye's share), so a farther texel counts if the edge can lie within D / 2
+    // (+ 2 px of the edge's anti-aliasing): past the last offset nearer in. 16 depth reads, 2 .. 45 render px each
+    // way (PSSR 45 %, eye scale 1.4: a render px is 1.5 eye px, 45 reach a gap of ~68 eye px)
+    const int offs[8] = int[8](2, 4, 7, 11, 16, 23, 32, 45);
+    float far_p = pd;
+    ivec2 far_r = r;
+    bool edge = false;
+    for (int j = 0; j < 8; ++j)
+    {
+        const int k = j & 3;
+        edge = edge || disp_at(r + ivec2(k < 2 ? 2 * k - 1 : 0, k < 2 ? 0 : 2 * k - 5) * (1 + (j >> 2))) > pd + 1.0;
+    }
+    [[dont_unroll]] for (int i = 0; i < 16; ++i)
+    {
+        const ivec2 t = r + ivec2((i & 1) != 0 ? offs[i >> 1] : -offs[i >> 1], 0);
+        const float pt = disp_at(t);
+        if (pt < far_p - 1.0 && float(i > 1 ? offs[(i >> 1) - 1] : 0) * pc.sx / pc.e2s <= 0.5 * (pd - pt) + 2.0)
+        {
+            far_p = pt;
+            far_r = t;
+        }
+    }
+    const ivec2 oq = ivec2(0, int(q * pc.half_h));
+    const uint sbase = (pc.seq % 3u) * MAX_RW * MAX_RH;
+    if (far_r == r)
+    { // the far surface here, or no step near enough to open a gap over it. The last frame's texel at the point this
+      // one's motion came from (nearest): this surface's (its depth), seen and stable, or kept from earlier
+        uvec2 pv = nothing();
+        const ivec2 t = ivec2(floor(vec2(r) + 0.5 + unpackHalf2x16(snap.px[sbase + uint(r.y) * MAX_RW + uint(r.x)].x)));
+        if (!reset && all(greaterThanEqual(t, ivec2(0))) && t.x < int(pc.rw) && t.y < int(pc.rh))
+        {
+            pv = imageLoad(hist, t + oq).xy;
+            if ((pv.y & 255u) >= uint(HIST_AGE) - 1u || abs(disp(uintBitsToFloat(pv.y & ZMASK)) - pd) > 1.0)
+                pv = nothing();
+        }
+        const uint pa = pv.y & 255u;
+        if (edge)
+        { // beside a nearer one: not this frame's colour, but what was kept here before, one frame older, once
+          // stable - texels near a step that moves toward them were written over with nothing just before it
+          // covered them (synth-b with the 2-texel edge: most of the history's gain gone)
+            const bool keep = pa != 255u && (pa > 0u || ((pv.y >> 8u) & 15u) >= STABLE);
+            imageStore(hist, r + o, keep ? uvec4(pv.x, (pv.y & ZMASK) | (pa + 1u), 0u, 0u) : uvec4(nothing(), 0u, 0u));
+            return;
+        }
+        const vec3 c = clamp(frame_at((vec2(r) + 0.5) * vec2(pc.sx, pc.sy)), 0.0, 1.0);
+        const uvec3 u = uvec3(round(c * 1023.0));
+        const float d = depth_at(r);
+        const uint stable = pa == 0u ? min(((pv.y >> 8u) & 15u) + 1u, 15u) : 0u;
+        imageStore(hist, r + o, uvec4(u.r | (u.g << 10u) | (u.b << 20u),
+                                      (floatBitsToUint(max(d, 0.0)) & ZMASK) | (stable << 8u), 0u, 0u));
+        return;
+    }
+    // covered: the last history at this point of the background, moved with the background's motion (snapshot
+    // motion points to the previous frame, render px)
+    vec3 col = vec3(0.0);
+    float z = 0.0, age = 0.0, n = 0.0;
+    if (!reset)
+    {
+        const uvec2 sw = snap.px[sbase + uint(far_r.y) * MAX_RW + uint(clamp(far_r.x, 0, int(pc.rw) - 1))];
+        const vec2 g = vec2(r) + unpackHalf2x16(sw.x); // in texels, from the texel centres
+        const ivec2 i0 = ivec2(floor(g));
+        const vec2 f = g - vec2(i0);
+        [[dont_unroll]] for (int j = 0; j < 4; ++j)
+        {
+            const ivec2 t = i0 + ivec2(j & 1, j >> 1);
+            if (any(lessThan(t, ivec2(0))) || t.x >= int(pc.rw) || t.y >= int(pc.rh))
+                continue;
+            const uvec2 v = imageLoad(hist, t + oq).xy;
+            const float a = float(v.y & 255u), pz = uintBitsToFloat(v.y & ZMASK);
+            const float w = ((j & 1) != 0 ? f.x : 1.0 - f.x) * ((j >> 1) != 0 ? f.y : 1.0 - f.y);
+            if (a < HIST_AGE && disp(pz) < pd - 1.0 && w > 0.0 && (a > 0.0 || ((v.y >> 8u) & 15u) >= STABLE))
+            {
+                col += vec3(uvec3(v.x, v.x >> 10u, v.x >> 20u) & 1023u) * w;
+                z += pz * w;
+                age = max(age, a);
+                n += w;
+            }
+        }
+    }
+    if (n > 0.01 && age + 1.0 < HIST_AGE)
+    {
+        const uvec3 u = uvec3(round(col / n));
+        imageStore(hist, r + o, uvec4(u.r | (u.g << 10u) | (u.b << 20u), (floatBitsToUint(z / n) & ZMASK) | uint(age + 1.0), 0u, 0u));
+    }
+    else
+        imageStore(hist, r + o, uvec4(nothing(), 0u, 0u));
+}

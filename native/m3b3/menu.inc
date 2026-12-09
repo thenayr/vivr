@@ -850,11 +850,12 @@ static const struct
 {
     int id;
     const char *path;
-} MVR_ON[] = {{IT_VRFILTER, VR_BILINEAR_FLAG}, {IT_VRGAPS, VR_FILL_MIRROR_FLAG}, {IT_VRHEAD, VR_HEAD_OFF_FLAG},
+} MVR_ON[] = {{IT_VRFILTER, VR_BILINEAR_FLAG}, {IT_VRHEAD, VR_HEAD_OFF_FLAG},
               {IT_VRRAW, VR_HEAD_RAW_FLAG},     {IT_VRGAZE, VR_GAZE_FLAG},
               {IT_VRMOVE, VR_MOVE_HEAD_FLAG}, {IT_VRTILT, VR_TILT_OFF_FLAG}, {IT_VRFP, VR_FP_START_OFF_FLAG},
               {IT_VRSCOPE, VR_SCOPE_FLAG}, {IT_VRPROTIER, VIVR_DIR "ps5-fg-vr-pro-tier"},
-              {IT_VRUIDEPTH, VR_UI_DEPTH_OFF_FLAG},
+              {IT_VRUIDEPTH, VR_UI_DEPTH_OFF_FLAG}, {IT_VRGAPAA, VR_FILL_AA_FLAG}, {IT_VRGAPROWS, VR_FILL_ROWS_FLAG},
+              {IT_VRHIST, VR_FILL_HISTORY_FLAG},
               {IT_VRFOVTYPE, VR_FOVEATE_FIXED_FLAG}, {IT_WHPUSH, WHEEL_PUSH_OFF_FLAG},
               {IT_WHWIN, WHEEL_WINDOWS_FLAG}};
 /* HUD in view: OFF = VR_HUD_OFF_FLAG; NEAR / MID / EDGE = VR_HUD_PULL_FLAG absent (0.55) / "0.7" / "0.85" */
@@ -867,6 +868,44 @@ static const char *const MVR_AIM[4] = {"0", "2", "6", nullptr};
 static const char *const MVR_AIM3[5] = {"same", nullptr, "2", "6", "7"};
 /* Aiming eye: VR_AIM_EYE_FLAG absent = RIGHT, "left" = LEFT, "both" = BOTH (vr.inc: off) */
 static const char *const MVR_AIMEYE[3] = {nullptr, "left", "both"};
+/* Gaps: a switch file per fill, the row's value's present and the others removed. BLUR = none, MIRROR =
+ * VR_FILL_MIRROR_FLAG (as before); the trial fills' files win over it in vr.inc's order (vr_poll_flag), which reading
+ * them back follows, so a file made by hand shows as the fill drawn */
+static const char *const MVR_GAPS[7] = {nullptr,
+                                        VR_FILL_MIRROR_FLAG,
+                                        VR_FILL_CONEWIDE_FLAG,
+                                        VR_FILL_CONEXL_FLAG,
+                                        VR_FILL_CONEROT_FLAG,
+                                        VR_FILL_GRADE_FLAG,
+                                        VR_FILL_MIX50_FLAG};
+static const int MVR_GAPS_ORDER[5] = {3, 2, 5, 6, 4}; /* vr.inc's: cone-xl, cone-wide, grade, mix50, cone-rot */
+/* Gap edges: as vr.inc draws them (vr_edges_width): HARD (absent or 0), SOFT / SOFTER = their widths (eye px); another
+ * width = OTHER */
+static int mvr_gaps_read(void)
+{
+    for (const int v : MVR_GAPS_ORDER)
+        if (sw_on(MVR_GAPS[v]))
+            return v;
+    return sw_on(VR_FILL_MIRROR_FLAG) ? 1 : 0;
+}
+static int mvr_edges_read(void)
+{
+    char t[SW_TEXT_MAX];
+    const uint32_t w = vr_edges_width(sw_text(VR_FILL_EDGES_FLAG, t, sizeof(t)), t);
+    return w == 0u ? 0 : w == VR_FILL_EDGES_SOFT ? 1 : w == VR_FILL_EDGES_SOFTER ? 2 : 3;
+}
+/* Gap band: VR_FILL_BAND_FLAG absent = OFF, else its width in eye px (empty: vr.inc's default); the rows' widths, the
+ * last value (OTHER) any other (5, 7) */
+static const uint32_t MVR_BAND[6] = {0u, 1u, 2u, 3u, 4u, 6u};
+static int mvr_band_read(void)
+{
+    char t[SW_TEXT_MAX];
+    const uint32_t w = vr_band_width(sw_text(VR_FILL_BAND_FLAG, t, sizeof(t)), t);
+    int i = 0;
+    while (i < 6 && MVR_BAND[i] != w)
+        i++;
+    return i;
+}
 /* Screen size: VR_FLAG's text while VR is on ("auto" and a scale of the game's field of view) */
 static const char *const MVR_SIZE[3] = {"auto0.9", "auto", "auto1.1"};
 static int g_mvr_last[IT_COUNT]; /* the values last read or written */
@@ -1016,6 +1055,9 @@ static void mvr_read(void)
                         : !strcmp(h, "6")               ? 3
                         : !strcmp(h, "7")               ? 4
                                                         : 5;
+    g_ival[IT_VRGAPS] = mvr_gaps_read();
+    g_ival[IT_VRGAPEDGE] = mvr_edges_read();
+    g_ival[IT_VRGAPBAND] = mvr_band_read();
     const int ae = sw_text(VR_AIM_EYE_FLAG, h, sizeof(h));
     g_ival[IT_VRAIMEYE] = ae < 0 ? 0 : !strcmp(h, "left") ? 1 : !strcmp(h, "both") ? 2 : 0;
     if (sw_on(VR_HUD_OFF_FLAG))
@@ -1066,6 +1108,24 @@ static void mvr_write(void)
     {
         g_mvr_last[IT_VRAIM3] = g_ival[IT_VRAIM3];
         mvr_put(VR_HEAD_AIM_3P_FLAG, MVR_AIM3[g_ival[IT_VRAIM3]]);
+    }
+    if (g_ival[IT_VRGAPS] != g_mvr_last[IT_VRGAPS] && g_ival[IT_VRGAPS] >= 0 && g_ival[IT_VRGAPS] < 7)
+    {
+        g_mvr_last[IT_VRGAPS] = g_ival[IT_VRGAPS];
+        for (int v = 1; v < 7; v++)
+            sw_set(MVR_GAPS[v], v == g_ival[IT_VRGAPS]);
+    }
+    if (g_ival[IT_VRGAPEDGE] != g_mvr_last[IT_VRGAPEDGE] && g_ival[IT_VRGAPEDGE] >= 0 && g_ival[IT_VRGAPEDGE] < 3)
+    {
+        g_mvr_last[IT_VRGAPEDGE] = g_ival[IT_VRGAPEDGE];
+        snprintf(s, sizeof(s), "%u", g_ival[IT_VRGAPEDGE] == 1 ? VR_FILL_EDGES_SOFT : VR_FILL_EDGES_SOFTER);
+        mvr_put(VR_FILL_EDGES_FLAG, g_ival[IT_VRGAPEDGE] == 0 ? nullptr : s);
+    }
+    if (g_ival[IT_VRGAPBAND] != g_mvr_last[IT_VRGAPBAND] && g_ival[IT_VRGAPBAND] >= 0 && g_ival[IT_VRGAPBAND] < 6)
+    {
+        g_mvr_last[IT_VRGAPBAND] = g_ival[IT_VRGAPBAND];
+        snprintf(s, sizeof(s), "%u", (unsigned)MVR_BAND[g_ival[IT_VRGAPBAND]]);
+        mvr_put(VR_FILL_BAND_FLAG, g_ival[IT_VRGAPBAND] == 0 ? nullptr : s);
     }
     if (g_ival[IT_VRAIMEYE] != g_mvr_last[IT_VRAIMEYE] && g_ival[IT_VRAIMEYE] >= 0 && g_ival[IT_VRAIMEYE] < 3)
     {
@@ -2243,6 +2303,8 @@ static void menu_input(uint32_t b, uint64_t now)
                                             : go_to(2, md_row_of(2, IT_VRPATCHES));
         else if (page == 9)
             go_to(5, md_row_of(5, IT_VRMORE));
+        else if (page == MD_GAPS_PAGE)
+            go_to(5, md_row_of(5, IT_VRGAPSPG));
         else if (page == 8)
             go_to(0, md_row_of(0, IT_SPAWN));
         else if (page == 7) /* Graphics (the TV's): from game patches */
@@ -2303,6 +2365,8 @@ static void menu_input(uint32_t b, uint64_t now)
             go_to(5, 0);
         else if (id == IT_VRMORE && go)
             go_to(9, 0);
+        else if (id == IT_VRGAPSPG && go)
+            go_to(MD_GAPS_PAGE, 0);
         else if (id == IT_VRPATCHES && go)
             go_to(10, 1);
         else if (id == IT_VREYES && go)
