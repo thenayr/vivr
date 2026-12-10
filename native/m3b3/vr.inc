@@ -3727,50 +3727,95 @@ static void vr_notify(const char *msg)
     (void)sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
+/* firmware table: picked by anchor match (offsets from theghostonline's PS5VR vr_exports_*.h) */
+struct vr_fw_row
+{
+    const char *name;
+    uint32_t hmd2_anchor; const char *hmd2_text;
+    uint32_t trk_anchor; const char *trk_text;
+    uint32_t init, open, fov, qbuf, qdisp, rinit, renable, rdisable, rbegin, rpredict, rsetparam;
+    uint32_t gstart, gstop, gresult;
+    uint32_t tquery, tinit, treg, tresult;
+    uint32_t device_start, cmd_fd; /* 13.60 only; 0 = late-headset retry off */
+};
+#define VR_NI "Not Initialized"
+#define VR_MIN "MININLIERS-FOR-MULTICAMSTRICTGRAVITYBOOT"
+static const vr_fw_row k_vr_fw[] = {
+    {"13.00-13.60", 0x7c686u, VR_NI, 0x1225e5u, VR_MIN,
+     0x2a670u, 0x2a740u, 0x27940u, 0x218c0u, 0x21940u, 0x21a00u, 0x21f00u, 0x21f90u, 0x220d0u, 0x220e0u, 0x22110u,
+     0x31b60u, 0x31b80u, 0x35510u, 0xe0u, 0x230u, 0x11e0u, 0x2890u, 0x2b140u, 0xb803cu},
+    {"12.20-12.40", 0x7c67eu, VR_NI, 0x1232e5u, VR_MIN,
+     0x2a260u, 0x2a330u, 0x27520u, 0x21470u, 0x214f0u, 0x215b0u, 0x21ab0u, 0x21b40u, 0x21c80u, 0x21c90u, 0x21cc0u,
+     0x31760u, 0x31780u, 0x35110u, 0xe0u, 0x230u, 0x11b0u, 0x2870u, 0u, 0u},
+    {"11.40-11.60", 0x136ab2u, VR_NI, 0x11ae8du, VR_MIN,
+     0x2a0c0u, 0x2a190u, 0x27360u, 0x21340u, 0x213c0u, 0x21480u, 0x21980u, 0x21a10u, 0x21b50u, 0x21b60u, 0x21b90u,
+     0x315a0u, 0x315c0u, 0x34f50u, 0xe0u, 0x230u, 0x11a0u, 0x2860u, 0u, 0u},
+    {"10.00-10.60", 0x136686u, VR_NI, 0x11aa7du, VR_MIN,
+     0x29f40u, 0x2a000u, 0x27240u, 0x212a0u, 0x21320u, 0x213c0u, 0x21890u, 0x21920u, 0x21a70u, 0x21a80u, 0x21ab0u,
+     0x31400u, 0x31420u, 0x34de0u, 0xe0u, 0x230u, 0x11a0u, 0x2880u, 0u, 0u},
+    {"9.00", 0x13b4e2u, VR_NI, 0x115a3du, VR_MIN,
+     0x2a310u, 0x2a3d0u, 0x275b0u, 0x215a0u, 0x21620u, 0x216c0u, 0x21ba0u, 0x21c30u, 0x21d80u, 0x21d90u, 0x21dc0u,
+     0x31870u, 0x31890u, 0x35ec0u, 0xe0u, 0x220u, 0x1170u, 0x2870u, 0u, 0u},
+    {"8.40", 0x13ae30u, "warped depth mip chain R", 0x115421u, "SceVrtMtxDepthMapWork",
+     0x29a30u, 0x29af0u, 0x26d00u, 0x21060u, 0x210e0u, 0x21180u, 0x21650u, 0x216e0u, 0x21810u, 0x21820u, 0x21850u,
+     0x30a60u, 0x30a80u, 0x34950u, 0xe0u, 0x220u, 0x1170u, 0x2880u, 0u, 0u},
+    {"7.20-7.61", 0x1306c3u, "Awarped depth mip chain R", 0x116779u, "SceVrtMtxDepthMapWork",
+     0x22f60u, 0x23020u, 0x20300u, 0x1ea90u, 0x1eb10u, 0x1eba0u, 0x1f060u, 0x1f0f0u, 0x1f220u, 0x1f230u, 0x1f260u,
+     0x29b50u, 0x29b70u, 0x2e0a0u, 0xe0u, 0x230u, 0xbf0u, 0x22f0u, 0u, 0u},
+};
+static uint32_t g_vr_cmd_fd = 0;
+static bool g_vr_is_1360 = false;
+
 static bool vr_bind(void)
 {
     if (g_vr.hmd2_base && g_vr.trk_base)
         return true;
     const int32_t r1 = sceSysmoduleLoadModule(0x12a);
     const int32_t r2 = sceSysmoduleLoadModule(0x12b);
-    const uintptr_t hb = vr_module_base(0x12a, "libSceHmd2.sprx", HMD2_ANCHOR, HMD2_ANCHOR_TEXT);
-    const uintptr_t tb = vr_module_base(0x12b, "libSceVrTracker2.sprx", TRK_ANCHOR, TRK_ANCHOR_TEXT);
-    flog(VR_LOG, "load Hmd2 0x%08x VrTracker2 0x%08x; bases %p %p (anchors checked)\n", (unsigned)r1, (unsigned)r2,
-         (void *)hb, (void *)tb);
-    if (!hb || !tb)
+    const vr_fw_row *R = nullptr;
+    uintptr_t hb = 0, tb = 0;
+    for (size_t i = 0; i < sizeof(k_vr_fw) / sizeof(k_vr_fw[0]) && !R; i++)
     {
-        /* another firmware's headset libraries (every address below is 13.60's): VR stays off, and without a word the
-         * headset just shows the TV picture in its cinematic mode, which looks like VIVR did not load (2026-12-07) */
+        hb = vr_module_base(0x12a, "libSceHmd2.sprx", k_vr_fw[i].hmd2_anchor, k_vr_fw[i].hmd2_text);
+        tb = hb ? vr_module_base(0x12b, "libSceVrTracker2.sprx", k_vr_fw[i].trk_anchor, k_vr_fw[i].trk_text) : 0;
+        if (hb && tb)
+            R = &k_vr_fw[i];
+    }
+    flog(VR_LOG, "load Hmd2 0x%08x VrTracker2 0x%08x; firmware table %s; bases %p %p\n", (unsigned)r1, (unsigned)r2,
+         R ? R->name : "none", (void *)hb, (void *)tb);
+    if (!R)
+    {
         static bool s_said = false;
         if (!s_said)
         {
             s_said = true;
-            flog(VR_LOG, "VR: the headset libraries are not 13.60's (anchor %s) - VR stays off\n",
-                 !hb ? "of libSceHmd2" : "of libSceVrTracker2");
-            vr_notify("VIVR: VR could not start.\nThis system software's PS VR2 libraries are not the ones VIVR knows "
-                      "(VR needs 13.60). The game stays on the TV.");
+            flog(VR_LOG, "VR: no firmware table matched the headset libraries - VR stays off\n");
+            vr_notify("VIVR: VR could not start.\nThis system software's PS VR2 libraries are not in VIVR's "
+                      "firmware table. The game stays on the TV.");
         }
         return false;
     }
-    g_vr.init = (int (*)(const void *))(hb + HMD2_INITIALIZE);
-    g_vr.open = (int (*)(int32_t, int32_t, int32_t, const void *))(hb + HMD2_OPEN);
-    g_vr.get_fov = (int (*)(float *))(hb + HMD2_GET_FOV);
-    g_vr.rep_qbuf = (vr_size_align (*)(void))(hb + HMD2_REP_QUERY_BUFFER);
-    g_vr.rep_qdisp = (vr_size_align (*)(void))(hb + HMD2_REP_QUERY_DISPLAY);
-    g_vr.rep_init = (int (*)(const void *, const void *))(hb + HMD2_REP_INITIALIZE);
-    g_vr.rep_enable = (int (*)(uint64_t))(hb + HMD2_REP_ENABLE);
-    g_vr.rep_disable = (int (*)(void))(hb + HMD2_REP_DISABLE);
-    g_vr.rep_begin = (int (*)(uint64_t))(hb + HMD2_REP_BEGIN);
-    g_vr.rep_predict = (int (*)(uint64_t, uint64_t *))(hb + HMD2_REP_PREDICT);
-    g_vr.rep_set_param = (int (*)(uint32_t, uint64_t, const void *, const void *))(hb + HMD2_REP_SET_PARAM);
-    g_vr.device_start = (int (*)(uint64_t, uint64_t))(hb + HMD2_DEVICE_START);
-    g_vr.gaze_start = (int (*)(void))(hb + HMD2_GAZE_START);
-    g_vr.gaze_stop = (int (*)(void))(hb + HMD2_GAZE_STOP);
-    g_vr.gaze_result = (int (*)(const vr_gaze_param *, vr_gaze_result *))(hb + HMD2_GAZE_RESULT);
-    g_vr.trk_query = (int (*)(const void *, void *))(tb + TRK_QUERY_MEMORY);
-    g_vr.trk_init = (int (*)(const void *))(tb + TRK_INITIALIZE);
-    g_vr.trk_register = (int (*)(int32_t, int32_t))(tb + TRK_REGISTER_DEVICE);
-    g_vr.trk_result = (int (*)(const void *, void *))(tb + TRK_GET_RESULT);
+    g_vr.init = (int (*)(const void *))(hb + R->init);
+    g_vr.open = (int (*)(int32_t, int32_t, int32_t, const void *))(hb + R->open);
+    g_vr.get_fov = (int (*)(float *))(hb + R->fov);
+    g_vr.rep_qbuf = (vr_size_align (*)(void))(hb + R->qbuf);
+    g_vr.rep_qdisp = (vr_size_align (*)(void))(hb + R->qdisp);
+    g_vr.rep_init = (int (*)(const void *, const void *))(hb + R->rinit);
+    g_vr.rep_enable = (int (*)(uint64_t))(hb + R->renable);
+    g_vr.rep_disable = (int (*)(void))(hb + R->rdisable);
+    g_vr.rep_begin = (int (*)(uint64_t))(hb + R->rbegin);
+    g_vr.rep_predict = (int (*)(uint64_t, uint64_t *))(hb + R->rpredict);
+    g_vr.rep_set_param = (int (*)(uint32_t, uint64_t, const void *, const void *))(hb + R->rsetparam);
+    g_vr.device_start = (int (*)(uint64_t, uint64_t))(hb + R->device_start);
+    g_vr.gaze_start = (int (*)(void))(hb + R->gstart);
+    g_vr.gaze_stop = (int (*)(void))(hb + R->gstop);
+    g_vr.gaze_result = (int (*)(const vr_gaze_param *, vr_gaze_result *))(hb + R->gresult);
+    g_vr.trk_query = (int (*)(const void *, void *))(tb + R->tquery);
+    g_vr.trk_init = (int (*)(const void *))(tb + R->tinit);
+    g_vr.trk_register = (int (*)(int32_t, int32_t))(tb + R->treg);
+    g_vr.trk_result = (int (*)(const void *, void *))(tb + R->tresult);
+    g_vr_cmd_fd = R->cmd_fd;
+    g_vr_is_1360 = R->cmd_fd != 0;
     g_vr.hmd2_base = hb;
     g_vr.trk_base = tb;
     return true;
@@ -3798,14 +3843,14 @@ static int vr_init(void)
     int32_t user = -1;
     const int32_t urc = sceUserServiceGetForegroundUser(&user);
     int hmd = g_vr.open(user, 0, 0, nullptr);
-    if (hmd == VR_NO_DEVICE && *(volatile int32_t *)(g_vr.hmd2_base + HMD2_CMD_FD) == -1)
+    if (hmd == VR_NO_DEVICE && *(volatile int32_t *)(g_vr.hmd2_base + g_vr_cmd_fd) == -1)
     {
         /* Hmd2 was loaded before the headset came up: its module start opens the devices only once */
         const int drc = g_vr.device_start(0, 0);
         g_vr_device_restarts++;
         hmd = g_vr.open(user, 0, 0, nullptr);
         flog(VR_LOG, "Hmd2 devices were closed: device start 0x%08x, cmd fd %d, open again 0x%08x\n", (unsigned)drc,
-             *(volatile int32_t *)(g_vr.hmd2_base + HMD2_CMD_FD), (unsigned)hmd);
+             *(volatile int32_t *)(g_vr.hmd2_base + g_vr_cmd_fd), (unsigned)hmd);
     }
     g_vr.hmd = hmd;
     flog(VR_LOG, "init 0x%08x fov 0x%08x (%.3f %.3f %.3f %.3f) user 0x%08x (rc 0x%08x) open 0x%08x\n", (unsigned)irc,
@@ -4195,6 +4240,8 @@ static uint64_t g_vr_release_log = 0; /* process time of the last log line */
 
 static void vr_ring_release(void)
 {
+    if (!g_vr_is_1360)
+        return;
     uint8_t *const ring = (uint8_t *)(g_vr.hmd2_base + HMD2_RING_CONTEXT);
     void (*const lock)(void *) = (void (*)(void *))(g_vr.hmd2_base + HMD2_MUTEX_LOCK);
     void (*const unlock)(void *) = (void (*)(void *))(g_vr.hmd2_base + HMD2_MUTEX_UNLOCK);
