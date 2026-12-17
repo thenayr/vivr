@@ -1221,7 +1221,7 @@ static void inline_counters_append(void)
     flog(VIVR_DIR "ps5-lsfg-run.txt",
          "mvfg: %s ready %d switches %llu blocks %llu generating %llu | stale %s blocks %llu (no new motion: menus) "
          "upscaler calls %llu, per block 0:%llu 1:%llu 2:%llu 3+:%llu | cuts %s %llu (flag %llu, fov %llu) blocks %llu | "
-         "display %s, ours registered %s, format pauses %llu%s\n",
+         "display %s, ours registered %s, format pauses %llu%s | ring %ux%u, blocks refused (render larger) %llu\n",
          g_fg_on ? "ON" : "off (LSFG)", (int)g_fg_ready, (unsigned long long)g_fg_switches,
          (unsigned long long)g_fg_blocks, (unsigned long long)g_fg_gen_blocks, g_fg_stale_on ? "on" : "OFF",
          (unsigned long long)g_fg_stale_blocks, (unsigned long long)g_mv_calls,
@@ -1230,7 +1230,7 @@ static void inline_counters_append(void)
          (unsigned long long)g_mv_cuts, (unsigned long long)g_mv_cuts_flag, (unsigned long long)g_mv_cuts_fov,
          (unsigned long long)g_fg_cut_blocks, g_fg_hdr ? "10-bit" : "8-bit",
          g_fg_reg_fmt < 0 ? "not known yet" : g_fg_reg_fmt ? "10-bit" : "8-bit", (unsigned long long)g_fg_fmt_blocks,
-         g_fg_fmt_block ? " (PAUSED now)" : "");
+         g_fg_fmt_block ? " (PAUSED now)" : "", g_fg_cap_w, g_fg_cap_h, (unsigned long long)g_fg_ring_refused);
     lsfg_hdr_counters_append();
 #if G6_FSR3
     flog(VIVR_DIR "ps5-lsfg-run.txt",

@@ -231,6 +231,72 @@ static uint32_t g_fg_stab_cur = 0;
 static uint64_t g_fg_stab_blocks = 0, g_fg_stab_fresh = 0; /* steadied; of them, with no history */
 static VkImageView g_fg_lvl[2][FG_LEVELS + 1] = {};
 static uint32_t g_fg_lvl_w[FG_LEVELS + 1], g_fg_lvl_h[FG_LEVELS + 1];
+/* THE RING'S SIZE (upstream #250, bsk193: 3898674; ported 2026-12-09). The snapshot slots, the keys, the dilated
+ * motion, the steadied depth (both histories and the eye pairs' copy), the pyramid's level 0 and vr.inc's disparity
+ * map were all allocated for a 2560x1440 render (~280 MB of the driver's bump-allocated pool, never given back) whatever
+ * the game renders at. mvfg_init now sizes them for the render it finds at bring-up (the motion texture's descriptor;
+ * PSSR 45 % on a Pro: 1728x972, ~134 MB). Both generators take the size as specialization constants 0 / 1 (mvfg.comp
+ * RW / RH, mvfg_classic.comp MAX_RW / MAX_RH: the ring's stride) with 2560x1440 as their default; fg_spv_sized writes it
+ * over the defaults in a copy of each module (no VkSpecializationInfo needed). A render later larger than the ring is
+ * refused (mvfg_record: logged, real frames until the game restarts); nothing is ever written past it.
+ * /data/vivr/ps5-fg-fullring at bring-up keeps the full size. Levels 1..9 keep their 2560x1440 sizes (FSR3 uses level
+ * 1 as its 1280x720 image), grown only for a ring taller than 16:9. */
+static uint32_t g_fg_cap_w = FG_RW, g_fg_cap_h = FG_RH;
+static uint64_t g_fg_ring_refused = 0; /* blocks refused: the render larger than the ring */
+static VkDeviceSize g_fg_snap_bytes = (VkDeviceSize)FG_RW * FG_RH * 8u * 3u, g_fg_keys_bytes = (VkDeviceSize)FG_RW * FG_RH * 4u * 2u;
+/* the hybrid (pass 9) keeps two 4K frames of words in the snapshot buffer: refused while that is smaller (mvfg_poll) */
+#define FG_HYBRID_BYTES ((VkDeviceSize)2u * FG_OW * 2176u * 4u)
+/* fg-spv-sized-begin (native/m3b3/tests/run_ring_spv_test.sh compiles this on the host)
+ * a module with the default values of its specialization constants 0 and 1 set to w and h: src itself when there is
+ * nothing to change (w x h = 2560x1440, or a module without them - one no code uses may be dropped), else *copy
+ * (malloc'd: the caller frees it after vkCreateShaderModule). nullptr: a malformed module, or one whose SpecId 0 / 1 is
+ * not a 32-bit OpSpecConstant - not built at this size. (upstream's, as in 3898674) */
+static const uint32_t *fg_spv_sized(const uint32_t *src, uint32_t words, uint32_t w, uint32_t h, uint32_t **copy)
+{
+    *copy = nullptr;
+    if (w == 2560u && h == 1440u)
+        return src;
+    if (words < 5u || src[0] != 0x07230203u)
+        return nullptr;
+    uint32_t id[2] = {0u, 0u}, set[2] = {0u, 0u};
+    for (int scan = 0; scan < 2; scan++)
+    {
+        for (uint32_t i = 5u; i < words;)
+        {
+            const uint32_t op = src[i] & 0xffffu, n = src[i] >> 16;
+            if (n == 0u || n > words - i)
+                return nullptr;
+            if (scan == 0 && op == 71u /* OpDecorate */ && n == 4u && src[i + 2] == 1u /* SpecId */ && src[i + 3] < 2u)
+                id[src[i + 3]] = src[i + 1];
+            else if (scan == 1 && op == 50u /* OpSpecConstant */)
+                for (int k = 0; k < 2; k++)
+                    if (id[k] && src[i + 2] == id[k])
+                    {
+                        if (n != 4u)
+                            return nullptr; /* not a 32-bit value */
+                        if (!*copy)
+                        {
+                            *copy = (uint32_t *)malloc((size_t)words * 4u);
+                            if (!*copy)
+                                return nullptr;
+                            memcpy(*copy, src, (size_t)words * 4u);
+                        }
+                        (*copy)[i + 3] = k == 0 ? w : h;
+                        set[k]++;
+                    }
+            i += n;
+        }
+    }
+    for (int k = 0; k < 2; k++)
+        if ((id[k] != 0u) != (set[k] == 1u))
+        {
+            free(*copy);
+            *copy = nullptr;
+            return nullptr;
+        }
+    return *copy ? *copy : src;
+}
+/* fg-spv-sized-end */
 static VkBuffer g_fg_snap = VK_NULL_HANDLE, g_fg_keys = VK_NULL_HANDLE, g_fg_tags = VK_NULL_HANDLE;
 static VkSampler g_fg_sampler = VK_NULL_HANDLE;
 /* the last recorded block's frame count, near plane and vertical field of view (radians: the upscaler's input +0x48,
@@ -311,9 +377,12 @@ static bool fg_pass(VkDevice device, int pass, const VkDescriptorType *types, ui
         return false;
     VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smi.codeSize = g_mvfg_spv_words[pass] * 4;
-    smi.pCode = g_mvfg_spv[pass];
+    uint32_t *sized = nullptr; /* the ring's size in the module (fg_spv_sized) */
+    smi.pCode = fg_spv_sized(g_mvfg_spv[pass], g_mvfg_spv_words[pass], g_fg_cap_w, g_fg_cap_h, &sized);
     VkShaderModule module = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(device, &smi, nullptr, &module) != VK_SUCCESS)
+    const bool made = smi.pCode && vkCreateShaderModule(device, &smi, nullptr, &module) == VK_SUCCESS;
+    free(sized);
+    if (!made)
         return false;
     VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -337,9 +406,12 @@ static bool fgc_pass(VkDevice device, int pass)
         return false;
     VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smi.codeSize = g_mvfgc_spv_words[pass] * 4;
-    smi.pCode = g_mvfgc_spv[pass];
+    uint32_t *sized = nullptr; /* the ring's size in the module (fg_spv_sized) */
+    smi.pCode = fg_spv_sized(g_mvfgc_spv[pass], g_mvfgc_spv_words[pass], g_fg_cap_w, g_fg_cap_h, &sized);
     VkShaderModule module = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(device, &smi, nullptr, &module) != VK_SUCCESS)
+    const bool made = smi.pCode && vkCreateShaderModule(device, &smi, nullptr, &module) == VK_SUCCESS;
+    free(sized);
+    if (!made)
         return false;
     VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -396,6 +468,58 @@ struct fg_writer
 
 extern "C" void lsfg_heap_dump(const char *title); /* heap.cpp: the chunks and blocks into /data/vivr/ps5-heap.txt */
 extern "C" void lsfg_heap_scope(int delta);        /* heap.cpp: +1 / -1 around building pipelines (its arena) */
+/* the ring's size (above) for mvfg_init: the render the game has now, from its motion texture's descriptor. Logged, so
+ * that each mode's size is known. The full 2560x1440 when the render is not seen in 2 s, is outside mvfg_record's
+ * 640..2560 x 360.. range or larger than 2560x1440's area, or with /data/vivr/ps5-fg-fullring. */
+static void fg_ring_size(const char *L)
+{
+#if G6_VR
+    const bool full = sw_on(VIVR_DIR "ps5-fg-fullring");
+#else
+    const bool full = true; /* upstream's generator alone is right at 2560x1440 only (S = 1.5) */
+#endif
+    uint32_t words[3][8], w = 0, h = 0;
+    uint64_t in[22];
+    /* mvview's hook went in just before this (lsfg_test.cpp) and the loader starts us once the game world draws (its
+     * upscaler is called): the next call (a frame or two) gives the size; up to 2 s for it (a paused game does not
+     * call it), then the full size */
+    bool seen = mv_snapshot(words, in);
+    for (int i = 0; !seen && !full && i < 200; i++)
+    {
+        usleep(10000);
+        seen = mv_snapshot(words, in);
+    }
+    if (seen)
+        mv_desc_size(words[0][1], words[0][2], &w, &h);
+#if G6_VR
+    const char *why = full ? " (" VIVR_DIR "ps5-fg-fullring)" : !seen ? " (the render not seen in 2 s)" : "";
+#else
+    const char *why = " (no VR generator in this build)";
+#endif
+    /* taller than 16:9 too, as long as the ring is no larger than 2560x1440's (w x h >= 2 x 65536 here: mvfg.comp's
+     * Guard keeps its second mask at keys word 65536, below its records at word RN, as at 2560x1440) */
+    if (!full && seen)
+    {
+        if (w >= 640u && w <= FG_RW && h >= 360u && (uint64_t)((w + 7u) & ~7u) * h <= (uint64_t)FG_RW * FG_RH)
+        {
+            uint32_t cw = (w + 7u) & ~7u; /* mvfg.comp's Guard: RW / 8 blocks a row (GUARD_BW) */
+            /* mvfg.comp's PASS 5 knows level 0 by its width (RW): not one of levels 1..9's (1280 at a 720p render) */
+            uint32_t lw = FG_RW;
+            for (int l = 1; l <= FG_LEVELS; l++)
+            {
+                lw = (lw + 1u) / 2u;
+                if (cw == lw)
+                    cw += 8u;
+            }
+            g_fg_cap_w = cw;
+            g_fg_cap_h = h;
+        }
+        else
+            why = " (outside 640..2560 wide, 360.. tall, 2560x1440's area)";
+    }
+    flog(L, "mvfg: render size at bring-up %ux%u -> the ring %ux%u%s%s\n", w, h, g_fg_cap_w, g_fg_cap_h,
+         g_fg_cap_w == FG_RW && g_fg_cap_h == FG_RH ? ", the full size" : "", why);
+}
 static void mvfg_init(VkDevice device, VmaAllocator allocator)
 {
     const char *const L = VIVR_DIR "ps5-worker.txt";
@@ -408,52 +532,89 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
                            ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     const VkDescriptorType t0[] = {SI, SI, SB, SB}, t1[] = {SB, ST, SB, ST, ST, ST, ST, ST}, t2[] = {ST, SB}, t3[] = {ST, SB, ST, ST},
                            t4[] = {ST, ST}, t6[] = {CS, CS, ST, SB, SB, SB, ST};
-    const uint64_t c0 = tsc();
+    fg_ring_size(L);
+    /* the pipelines at the ring's size (both generators: the VR one's on upstream's set layouts) */
+    auto build = [&]() -> bool {
 #if G6_PROF
-    lsfg_heap_dump("before MOTION's pipelines");
-#endif
-#if G6_PROF
-    bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 8) && fg_pass(device, 2, t2, 2) &&
-              fg_pass(device, 3, t3, 4) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2);
-    lsfg_heap_dump("before MOTION's pass 6");
-    ok = ok && fg_pass(device, 6, t6, 7);
-    lsfg_heap_dump("after MOTION's pass 6");
-    ok = ok && fg_pass(device, 7, t6, 7) && fg_pass(device, 8, t6, 7) && fg_pass(device, 9, t6, 7);
+        lsfg_heap_dump("before MOTION's pipelines");
+        bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 8) && fg_pass(device, 2, t2, 2) &&
+                  fg_pass(device, 3, t3, 4) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2);
+        lsfg_heap_dump("before MOTION's pass 6");
+        ok = ok && fg_pass(device, 6, t6, 7);
+        lsfg_heap_dump("after MOTION's pass 6");
+        return ok && fg_pass(device, 7, t6, 7) && fg_pass(device, 8, t6, 7) && fg_pass(device, 9, t6, 7);
 #else
-    const bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 8) && fg_pass(device, 2, t2, 2) &&
-                    fg_pass(device, 3, t3, 4) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2) &&
-                    fg_pass(device, 6, t6, 7) && fg_pass(device, 7, t6, 7) && fg_pass(device, 8, t6, 7) &&
-                    fg_pass(device, 9, t6, 7);
+        return fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 8) && fg_pass(device, 2, t2, 2) &&
+               fg_pass(device, 3, t3, 4) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2) &&
+               fg_pass(device, 6, t6, 7) && fg_pass(device, 7, t6, 7) && fg_pass(device, 8, t6, 7) &&
+               fg_pass(device, 9, t6, 7);
 #endif
-    flog(L, "mvfg: 10 pipelines -> %s (%llu ms)\n", ok ? "ok" : "FAILED", (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
-    if (!ok)
-        return;
+    };
 #if G6_VR
-    {
-        const uint64_t c1 = tsc();
-        g_fgc_ok = true;
-        for (int p = 0; p < FGC_PASSES && g_fgc_ok; p++)
-            g_fgc_ok = fgc_pass(device, p);
-        flog(L, "mvfg: the VR generator's %d pipelines (mvfg_classic.comp) -> %s (%llu ms)\n", FGC_PASSES,
-             g_fgc_ok ? "ok" : "FAILED: VR records upstream's", (unsigned long long)(TSC_NS(c1, tsc()) / 1000000ull));
-    }
+    auto build_classic = [&]() -> bool {
+        bool ok = true;
+        for (int p = 0; p < FGC_PASSES && ok; p++)
+            ok = fgc_pass(device, p);
+        return ok;
+    };
 #endif
-
-    /* resources (~230 MB from the pool) */
-    const size_t rn = (size_t)FG_RW * FG_RH;
-    void *tags_mapped = nullptr;
-    g_fg_snap = fg_buffer(allocator, rn * 8u * 3u, false, nullptr);
-    g_fg_keys = fg_buffer(allocator, rn * 4u * 2u, false, nullptr);
-    g_fg_tags = fg_buffer(allocator, 64, true, &tags_mapped);
-    g_fg_dil = fg_image(device, allocator, FG_RW, FG_RH);
-    for (int h = 0; h < 2; h++) /* .x the smoothed depth (signed: the side), .y the held nearer depth (mvfg.comp PASS 1) */
-        g_fg_stab[h] = fg_image(device, allocator, FG_RW, FG_RH, VK_FORMAT_R32G32_SFLOAT);
-    g_fg_stab_z = fg_image(device, allocator, FG_RW, FG_RH, VK_FORMAT_R32_SFLOAT);
-    bool res = g_fg_snap && g_fg_keys && g_fg_tags && tags_mapped && g_fg_dil && g_fg_stab[0] && g_fg_stab[1] && g_fg_stab_z;
-    for (int l = 0; l <= FG_LEVELS; l++)
+    for (int round = 0; round < 2; round++)
     {
-        g_fg_lvl_w[l] = l == 0 ? FG_RW : (g_fg_lvl_w[l - 1] + 1) / 2;
-        g_fg_lvl_h[l] = l == 0 ? FG_RH : (g_fg_lvl_h[l - 1] + 1) / 2;
+        const uint64_t c0 = tsc();
+        const bool ok = build();
+        flog(L, "mvfg: 10 pipelines (ring %ux%u) -> %s (%llu ms)\n", g_fg_cap_w, g_fg_cap_h, ok ? "ok" : "FAILED",
+             (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
+#if G6_VR
+        if (ok)
+        {
+            const uint64_t c1 = tsc();
+            g_fgc_ok = build_classic();
+            flog(L, "mvfg: the VR generator's %d pipelines (mvfg_classic.comp) -> %s (%llu ms)\n", FGC_PASSES,
+                 g_fgc_ok ? "ok" : "FAILED: VR records upstream's", (unsigned long long)(TSC_NS(c1, tsc()) / 1000000ull));
+        }
+        const bool all = ok && g_fgc_ok;
+#else
+        const bool all = ok;
+#endif
+        if (all || (g_fg_cap_w == FG_RW && g_fg_cap_h == FG_RH))
+        {
+            if (!ok)
+                return;
+            break;
+        }
+        /* the pipelines at the ring's size did not build: the full size, the modules unchanged, as before */
+        flog(L, "mvfg: pipelines for the %ux%u ring FAILED - building them for %ux%u\n", g_fg_cap_w, g_fg_cap_h, FG_RW, FG_RH);
+        g_fg_cap_w = FG_RW;
+        g_fg_cap_h = FG_RH;
+    }
+
+    /* resources: the ring at g_fg_cap_w x g_fg_cap_h (~280 MB from the pool at 2560x1440) */
+    const size_t rn = (size_t)g_fg_cap_w * g_fg_cap_h;
+    g_fg_snap_bytes = (VkDeviceSize)rn * 8u * 3u;
+    /* (FSR3 keeps its 1280x720 keys in this buffer too: at least that much) */
+    g_fg_keys_bytes = (VkDeviceSize)(rn * 4u * 2u > 1280u * 720u * 4u * 2u ? rn * 4u * 2u : 1280u * 720u * 4u * 2u);
+    void *tags_mapped = nullptr;
+    g_fg_snap = fg_buffer(allocator, g_fg_snap_bytes, false, nullptr);
+    g_fg_keys = fg_buffer(allocator, g_fg_keys_bytes, false, nullptr);
+    g_fg_tags = fg_buffer(allocator, 64, true, &tags_mapped);
+    g_fg_dil = fg_image(device, allocator, g_fg_cap_w, g_fg_cap_h);
+    for (int h = 0; h < 2; h++) /* .x the smoothed depth (signed: the side), .y the held nearer depth (mvfg.comp PASS 1) */
+        g_fg_stab[h] = fg_image(device, allocator, g_fg_cap_w, g_fg_cap_h, VK_FORMAT_R32G32_SFLOAT);
+    g_fg_stab_z = fg_image(device, allocator, g_fg_cap_w, g_fg_cap_h, VK_FORMAT_R32_SFLOAT);
+    bool res = g_fg_snap && g_fg_keys && g_fg_tags && tags_mapped && g_fg_dil && g_fg_stab[0] && g_fg_stab[1] && g_fg_stab_z;
+    /* level 0 at the ring's size; 1..9 at 2560x1440's halvings (FSR3's), or the ring's where those are larger (a ring
+     * taller than 16:9) */
+    size_t lv = 0;
+    for (int l = 0, fw = FG_RW, fh = FG_RH, cw = g_fg_cap_w, ch = g_fg_cap_h; l <= FG_LEVELS; l++)
+    {
+        if (l > 0)
+        {
+            fw = (fw + 1) / 2, fh = (fh + 1) / 2;
+            cw = (cw + 1) / 2, ch = (ch + 1) / 2;
+        }
+        g_fg_lvl_w[l] = l == 0 ? g_fg_cap_w : (uint32_t)(fw > cw ? fw : cw);
+        g_fg_lvl_h[l] = l == 0 ? g_fg_cap_h : (uint32_t)(fh > ch ? fh : ch);
+        lv += 2u * (size_t)g_fg_lvl_w[l] * g_fg_lvl_h[l] * 8u;
         for (int h = 0; h < 2; h++)
         {
             g_fg_lvl[h][l] = fg_image(device, allocator, g_fg_lvl_w[l], g_fg_lvl_h[l]);
@@ -472,8 +633,11 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sci.maxLod = 0.0f;
     res = res && vkCreateSampler(device, &sci, nullptr, &g_fg_sampler) == VK_SUCCESS;
-    flog(L, "mvfg: buffers + images (~%zu MB) + sampler -> %s\n",
-         (rn * 8u * 3u + rn * 8u + rn * 8u * 3u + rn * 8u + rn * 20u) >> 20, res ? "ok" : "FAILED");
+    flog(L, "mvfg: buffers + images (ring %ux%u: snapshot %zu + keys %zu + dilated %zu + steadied depth %zu + pyramid %zu = "
+            "%zu MB) + sampler -> %s\n",
+         g_fg_cap_w, g_fg_cap_h, (size_t)g_fg_snap_bytes >> 20, (size_t)g_fg_keys_bytes >> 20, (rn * 8u) >> 20,
+         (rn * 20u) >> 20, lv >> 20, ((size_t)g_fg_snap_bytes + (size_t)g_fg_keys_bytes + rn * 8u + rn * 20u + lv) >> 20,
+         res ? "ok" : "FAILED");
     if (!res)
         return;
 
@@ -498,7 +662,7 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
         VkDescriptorSet s = VK_NULL_HANDLE;
         return vkAllocateDescriptorSets(device, &ai, &s) == VK_SUCCESS ? s : VK_NULL_HANDLE;
     };
-    const VkDeviceSize snap_bytes = rn * 8u * 3u, keys_bytes = rn * 4u * 2u;
+    const VkDeviceSize snap_bytes = g_fg_snap_bytes, keys_bytes = g_fg_keys_bytes; /* the ring's */
     fg_writer w;
     bool sets = true;
     g_fg_set_snap = alloc_set(0);
@@ -583,8 +747,7 @@ static bool mvfg_post_sets(VkDevice device, VkDescriptorPool pool, const VkImage
     if (!g_fg_ready || !g_backend)
         return false;
     const VkDescriptorType ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    const size_t rn = (size_t)FG_RW * FG_RH;
-    const VkDeviceSize snap_bytes = rn * 8u * 3u, keys_bytes = rn * 4u * 2u;
+    const VkDeviceSize snap_bytes = g_fg_snap_bytes, keys_bytes = g_fg_keys_bytes; /* the ring's */
     fg_writer w;
     bool ok = true;
     for (int r = 0; r < 3; r++)
@@ -762,17 +925,22 @@ static void mvfg_poll(void)
         }
     }
     {
-        const bool hybrid = sw_on(VIVR_DIR "ps5-fg-hybrid");
-        static bool logged = false;
-        if (hybrid != g_hybrid_on || !logged)
+        const bool asked = sw_on(VIVR_DIR "ps5-fg-hybrid");
+        /* its saved UI (pass 9: two 4K frames of words) lives in the snapshot buffer: not with a ring smaller than that */
+        const bool hybrid = asked && g_fg_snap_bytes >= FG_HYBRID_BYTES;
+        static bool logged = false, refused = false;
+        if (hybrid != g_hybrid_on || !logged || (asked && !hybrid) != refused)
         {
             if (hybrid && !g_hybrid_on && g_backend)
                 g_backend->Reset(); /* LSFG's history is stale after the frames it did not see */
             g_hybrid_on = hybrid;
             logged = true;
+            refused = asked && !hybrid;
             flog(VIVR_DIR "ps5-worker.txt", "live: hybrid %s\n",
-                 hybrid ? "ON (with Generator FSR3: LSFG generates too, its UI pixels kept over FSR3's frame; SDR)"
-                        : "off");
+                 hybrid    ? "ON (with Generator FSR3: LSFG generates too, its UI pixels kept over FSR3's frame; SDR)"
+                 : refused ? "refused: the ring (sized for the render at bring-up) is too small for its saved UI - "
+                             "restart with " VIVR_DIR "ps5-fg-fullring"
+                           : "off");
         }
     }
     {
@@ -930,16 +1098,16 @@ static void guard_dispatch(VkCommandBuffer cmd, fg_push pc, uint32_t r, uint32_t
     if (!FG_PROF(2))
     {
         pc.half_ = 1;
-        fg_dispatch(cmd, 8, g_fg_set_resolve[r][0][tgt], pc, FG_RW / 8u, FG_RH / 8u);
+        fg_dispatch(cmd, 8, g_fg_set_resolve[r][0][tgt], pc, g_fg_cap_w / 8u, g_fg_cap_h / 8u);
         pc.half_ = 2;
-        fg_dispatch(cmd, 8, g_fg_set_resolve[r][0][tgt], pc, FG_RW / 8u, FG_RH / 8u);
+        fg_dispatch(cmd, 8, g_fg_set_resolve[r][0][tgt], pc, g_fg_cap_w / 8u, g_fg_cap_h / 8u);
     }
     /* v0.8: the per-pixel tests once per render pixel and block (the keys buffer's second half), not once per 4K
      * pixel and generated frame */
     if (!FG_PROF(1))
     {
         pc.half_ = 4;
-        fg_dispatch(cmd, 8, g_fg_set_resolve[r][0][tgt], pc, FG_RW, FG_RH);
+        fg_dispatch(cmd, 8, g_fg_set_resolve[r][0][tgt], pc, g_fg_cap_w, g_fg_cap_h); /* the ring's size: mvfg.comp's RW x RH */
     }
     for (uint32_t g = 0; g < gens; g++)
     {
@@ -1168,7 +1336,7 @@ static bool es_record(VkCommandBuffer cmd, uint64_t frame)
         return false;
     const uint32_t rw = (((words[0][2] & 0x3fffu) << 2) | (words[0][1] >> 30)) + 1u;
     const uint32_t rh = ((words[0][2] >> 14) & 0x3fffu) + 1u;
-    if (rw < 640u || rw > FG_RW || rh < 360u || rh > FG_RH || !(g_fg_vr_wants || rw != FG_RW || rh != FG_RH))
+    if (rw < 640u || rw > g_fg_cap_w || rh < 360u || rh > g_fg_cap_h || !(g_fg_vr_wants || rw != FG_RW || rh != FG_RH))
         return false; /* upstream's generator runs this block: its own pass 0 at the frame's end */
     ps5vk_ps5_set_raw_view(g_mv_views[0], words[0]);
     ps5vk_ps5_set_raw_view(g_mv_views[1], words[1]);
@@ -1271,7 +1439,7 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         pc.hud_mask |= 32u; /* bit 5: HEAD (mvfg.comp head_map) */
         memcpy(pc.q_ab, g_fg_head.q_ab, sizeof(pc.q_ab));
         pc.tan_[1] = tanf(0.5f * g_fg_block_vfov);
-        pc.tan_[0] = pc.tan_[1] * (float)FG_RW / (float)FG_RH;
+        pc.tan_[0] = pc.tan_[1] * (float)g_fg_cap_w / (float)g_fg_cap_h; /* mvfg.comp's image: the ring's RW x RH */
     }
     /* did the game run its upscaler (new motion) since the last block? */
     const uint64_t calls = g_mv_calls;
@@ -1295,12 +1463,31 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
      * 2026-12-04, the first flat launches that ran upstream's generator) */
     uint32_t rw = (((words[0][2] & 0x3fffu) << 2) | (words[0][1] >> 30)) + 1u;
     uint32_t rh = ((words[0][2] >> 14) & 0x3fffu) + 1u;
-    if (rw < 640u || rw > FG_RW || rh < 360u || rh > FG_RH)
-        rw = FG_RW, rh = FG_RH;
+    if (rw < 640u || rh < 360u)
+        rw = g_fg_cap_w, rh = g_fg_cap_h;
+    {
+        /* the ring is sized at bring-up (fg_ring_size): a larger render is refused, nothing is written past it */
+        static uint32_t s_out_w = 0, s_out_h = 0;
+        const bool out = rw > g_fg_cap_w || rh > g_fg_cap_h;
+        if (out ? (rw != s_out_w || rh != s_out_h) : s_out_w != 0u)
+            flog(VIVR_DIR "ps5-worker.txt",
+                 out ? "mvfg: render size %ux%u is larger than the ring (%ux%u, sized at bring-up): real frames only - "
+                       "restart the game to size it again (or " VIVR_DIR "ps5-fg-fullring)\n"
+                     : "mvfg: render size %ux%u fits the ring (%ux%u) again\n",
+                 rw, rh, g_fg_cap_w, g_fg_cap_h);
+        s_out_w = out ? rw : 0u;
+        s_out_h = out ? rh : 0u;
+        if (out)
+        {
+            g_fg_last_seq = ~0ull;
+            g_fg_ring_refused++;
+            return false;
+        }
+    }
     const bool sub = rw != FG_RW || rh != FG_RH;
     const bool classic = g_fgc_ok && !g_fg_vr_gen92 && (g_fg_vr_wants || sub);
     if (!classic)
-        rw = FG_RW, rh = FG_RH;
+        rw = g_fg_cap_w, rh = g_fg_cap_h; /* upstream's generator: the ring's size (2560x1440 unless it is smaller) */
     {
         static int s_said = -1;
         const int now = classic ? (g_fg_vr_wants ? 1 : 2) : 0;
@@ -1315,7 +1502,7 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     g_fg_block_classic = classic;
 #else
     const bool classic = false;
-    const uint32_t rw = FG_RW, rh = FG_RH;
+    const uint32_t rw = g_fg_cap_w, rh = g_fg_cap_h; /* 2560x1440: without the VR generator the ring stays full */
 #endif
     if (classic && es_early(seq))
     {
@@ -1413,7 +1600,7 @@ static void lsfg_guard_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, 
     const bool cut = g_fg_cut_on && cuts != g_fg_cuts_seen && new_calls != 0;
     g_fg_cuts_seen = cuts;
     pc.stale = (stale ? 1u : 0u) | (cut ? 2u : 0u);
-    fg_dispatch(cmd, 0, g_fg_set_snap, pc, FG_RW, FG_RH);
+    fg_dispatch(cmd, 0, g_fg_set_snap, pc, g_fg_cap_w, g_fg_cap_h);
     if (!generated || g_backend->Count() == 0)
         return;
     pc.ntimes = gens;

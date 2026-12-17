@@ -15,7 +15,12 @@
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const uint RW = 2560u, RH = 1440u, RN = RW * RH;
+/* the ring's size (upstream #250, 3898674): specialization constants 0 / 1, 2560x1440 by default. mvfg.inc fg_spv_sized
+ * writes the size of the ring it allocated (the render found at bring-up) over the defaults; S stays 1.5, so this
+ * generator is right at a 2560x1440 render only (smaller ones run mvfg_classic.comp) - the size keeps it inside the ring */
+layout(constant_id = 0) const uint RW = 2560u;
+layout(constant_id = 1) const uint RH = 1440u;
+const uint RN = RW * RH;
 const float S = 1.5;
 const float NEAR = 0.05;
 
