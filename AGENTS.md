@@ -206,6 +206,7 @@ Log lines are written as sentences on purpose: grep them for the quoted text abo
 
   | Since | Change (upstream) | Old behaviour back | Live | Evidence / log |
   |---|---|---|---|---|
+  | eyepass-speed | the eye pass's first phase only over a box round the fovea; foveation kept while the menu, a banner or the gaze ring shows (`vrstereo.comp` "THE FOVEA BOX", `block_full`, `vrfovbox.h`) | `ps5-fg-vr-fovea-box-off`, `ps5-fg-vr-overlay-fovea-off` | yes | `docs/vr-tests.md` 2026-12-10; VR log `fovea box:`, `fovea:` |
   | c117 | GPU frame copy-in (`a788fb3`, `copyin.inc`) | `ps5-fg-gpucopy-off` | yes | `docs/vr-tests.md` 2026-12-07; worker `live: frame copy-in on the ...` |
   | c116 | heat-haze input zeroed after resets, Heat haze AUTO stays on (#194, `haze_reset.inc`) | `ps5-fg-haze-reset-off` | yes | worker `haze reset:` |
   | c116 | UI layer search for HUD in view (`1b241ee` + 5N, `dcbprobe.inc` `uiauto_*`) | `ps5-fg-vr-uifind-off` | yes | VR log `hud:` |

@@ -139,6 +139,7 @@ if [ "$G6_FSR3" = 1 ]; then
 fi
 cp "$M3/vr.inc" /tmp/vr.inc               # the PSVR2 output (included only with G6_VR=1)
 cp "$M3/vrstereo_spv.h" /tmp/vrstereo_spv.h # its eye-pair pass (gen_vrstereo_spv_h.sh from vrstereo.comp)
+cp "$M3/vrfovbox.h" /tmp/vrfovbox.h         # the fovea box's size (included by vr.inc)
 cp "$M3/menu.inc" /tmp/menu.inc           # the in-game menu (included by the inline loop)
 cp "$M3/fmradio.inc" /tmp/fmradio.inc     # the FM radio mod's overlay and pad (included by menu.inc)
 cp "$M3/hotas.inc" /tmp/hotas.inc         # the flight-stick probe (included by the inline loop, before menu.inc)
