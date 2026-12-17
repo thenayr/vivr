@@ -50,6 +50,9 @@ const uint STALE = 0x80000000u;
 /* a slot whose frame starts a camera cut (HANDOFF item 55): tagged frame | CUT. Only B's tag is tested for it: the motion
  * from the frame before the cut to the cut frame is meaningless; the block after (A = the cut frame) is ordinary. */
 const uint CUT = 0x40000000u;
+/* #9: the HUD can overwrite motion after the game has used it. As in upstream b873742, 64 bad samples
+ * on an 8x8 grid reject the snapshot. The three vote counters live in the existing 16-word tag buffer. */
+const uint BAD_BASE = 9u, BAD_LIMIT = 64u;
 /* VR step 3 (hud_mask bit 2, vr.inc vr_block_head): the game camera follows the head, and the head's turn between A and
  * B is no motion to interpolate - the headset's reprojection turns a frame exactly. Prep takes it out of B's motion and
  * the resolve reads A where A, seen with B's head orientation, holds each point: the generated frames keep B's head
@@ -73,13 +76,24 @@ vec2 head_map(vec4 q, vec2 pos, vec2 size)
 layout(set = 0, binding = 0) uniform texture2D motion_tex;
 layout(set = 0, binding = 1) uniform texture2D depth_tex;
 layout(std430, set = 0, binding = 2) writeonly buffer Snap { uvec2 px[]; } snap;
-layout(std430, set = 0, binding = 3) buffer Tags { uint tag[4]; } tags;
+layout(std430, set = 0, binding = 3) buffer Tags { uint tag[16]; } tags;
 void main()
 {
     const uvec2 o = gl_GlobalInvocationID.xy;
     if (o.x >= pc.rw || o.y >= pc.rh)
         return;
     const uint slot = slot_of(pc.seq + 1u);
+    if (o.x == 0u && o.y == 0u)
+    {
+        /* Only consume a completed dispatch's votes: we copy j+1 but generate from j. Invalidate j's
+         * tag so neither this resolve nor the next one's occlusion test can use its motion. This also
+         * runs on tag-only blocks (a missed early copy), and is idempotent after an early copy. */
+        const uint cur = slot_of(pc.seq);
+        if (tags.tag[BAD_BASE + cur] >= BAD_LIMIT && (tags.tag[cur] & ~CUT) == pc.seq)
+            tags.tag[cur] = ~0u;
+        tags.tag[BAD_BASE + cur] = 0u;
+        tags.tag[BAD_BASE + slot_of(pc.seq + 2u)] = 0u;
+    }
     /* stale bit 2: the early snapshot (mvfg.inc es_record), this same pass put into the game's command stream right
      * before PSSR, already copied frame seq+1's motion + depth and wrote its tag - at the frame's end the game may have
      * reused the motion image. Only the flags are left (an 8x8 dispatch): a menu (STALE), or a camera cut on a frame
@@ -95,8 +109,18 @@ void main()
         }
         return;
     }
-    const vec2 mv = texelFetch(motion_tex, ivec2(o), 0).xy;
-    const float d = texelFetch(depth_tex, ivec2(o), 0).x;
+    vec2 mv = texelFetch(motion_tex, ivec2(o), 0).xy;
+    float d = texelFetch(depth_tex, ivec2(o), 0).x;
+    // The game's letterbox marker is not corruption. Real motion can exceed 700 render pixels.
+    const bool bad_mv = any(isnan(mv)) || any(isinf(mv)) ||
+                        (dot(mv, mv) > 16000000.0 && mv != vec2(-10000.0));
+    const bool bad_z = !(d >= 0.0 && d <= 1.0);
+    if (bad_mv)
+        mv = vec2(0.0);
+    if (bad_z)
+        d = 0.0;
+    if ((bad_mv || bad_z) && ((o.x | o.y) & 7u) == 0u)
+        atomicAdd(tags.tag[BAD_BASE + slot], 1u);
     snap.px[slot * RN + o.y * MAX_RW + o.x] = uvec2(packHalf2x16(mv), floatBitsToUint(d));
     if (o.x == 0u && o.y == 0u)
         tags.tag[slot] = (pc.seq + 1u) | ((pc.stale & 1u) != 0u ? STALE : ((pc.stale & 2u) != 0u ? CUT : 0u));
@@ -125,6 +149,7 @@ layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D lvl0b;
 layout(set = 0, binding = 5, rg32f) uniform image2D hist0;
 layout(set = 0, binding = 6, rg32f) uniform image2D hist1;
 layout(set = 0, binding = 7, r32f) uniform writeonly image2D stabz;
+layout(std430, set = 0, binding = 8) readonly buffer Tags { uint tag[4]; } tags;
 const uint STAB_ON = 1u, STAB_HIST = 2u, STAB_CUR1 = 4u; // bits 8..15: this frame's share x 255; 16..23: hold frames
 const float STAB_TO_NEAR = 0.6, STAB_TO_FAR = 0.2;
 void main()
@@ -152,6 +177,26 @@ void main()
             bd = d;
             bm = unpackHalf2x16(w.x);
         }
+    }
+    // A real-frame copy needs B's depth at B's coordinates, not a scatter through overwritten motion.
+    // Seed fresh history for the next clean block and populate both generated depth images directly.
+    if ((tags.tag[slot_of(pc.seq)] & ~(STALE | CUT)) != pc.seq)
+    {
+        if ((pc.stab & STAB_ON) != 0u)
+        {
+            const vec4 h = vec4(bd, bd, 0.0, 0.0);
+            if ((pc.stab & STAB_CUR1) != 0u)
+                imageStore(hist1, o, h);
+            else
+                imageStore(hist0, o, h);
+            imageStore(stabz, o, vec4(bd));
+        }
+        const vec4 real = vec4(0.0, 0.0, bd, 1.0);
+        imageStore(dil, o, vec4(real.xyz, 2.0)); // valid for the real pair, skip both scatter passes
+        imageStore(lvl0a, o, real);
+        if (pc.ntimes > 1u)
+            imageStore(lvl0b, o, real);
+        return;
     }
     if ((pc.stab & STAB_ON) != 0u)
     {
@@ -246,6 +291,8 @@ void main()
     if (o.x >= int(pc.rw) || o.y >= int(pc.rh))
         return;
     const vec4 v = imageLoad(dil, o);
+    if (v.w > 1.5)
+        return;
     const uint key = floatBitsToUint(max(v.z, 0.0)) + 1u; // reversed-Z: larger = nearer; +1 so the sky (0) still counts
     const vec4 w = vec4(v.xy, v.z, 1.0);
     splat(0u, vec2(o) + (1.0 - pc.t0) * v.xy, key, w);
@@ -504,19 +551,19 @@ void main()
     const ivec2 osz = imageSize(outImg);
     if (p.x >= osz.x || p.y >= osz.y)
         return;
+    const uint cur = tags.tag[slot_of(pc.seq)];
+    if ((cur & ~(STALE | CUT)) != pc.seq)
+    {
+        // Missing or overwritten motion: B is the pose and depth used for all of this block's eye pairs.
+        imageStore(outImg, p, texelFetch(frameB, p, 0));
+        return;
+    }
     /* a menu (owner 2026-11-28: the bottom-right button hints ghosted): the game stops calling its upscaler, so the
      * motion is the last world frame's and would drag the menu's text along it. A or B without world motion (in the
      * menu, entering it, leaving it): the nearer real frame, like the HUD rectangles. */
-    if (tags.tag[slot_of(pc.seq)] == (pc.seq | STALE) || tags.tag[slot_of(pc.seq - 1u)] == ((pc.seq - 1u) | STALE) ||
-        tags.tag[slot_of(pc.seq)] == (pc.seq | CUT))
+    if (cur != pc.seq || tags.tag[slot_of(pc.seq - 1u)] == ((pc.seq - 1u) | STALE))
     {
         imageStore(outImg, p, pc.t < 0.5 && !head_on() ? texelFetch(frameA, p, 0) : texelFetch(frameB, p, 0));
-        return;
-    }
-    if (tags.tag[slot_of(pc.seq)] != pc.seq)
-    {
-        /* frame j's motion was never snapshotted (its block did not run): show frame j rather than guess */
-        imageStore(outImg, p, texelFetch(frameB, p, 0));
         return;
     }
     const vec2 S2 = vec2(pc.sx, pc.sy);

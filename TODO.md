@@ -371,10 +371,10 @@ Measured 2026-12-04 (`docs/upstream-v09-frame-time.md`, "Console results"): abou
 ## Base PS5 VR default: 1116p (c94) - untested on a base PS5
 
 Upstream measured (`b873742`, base PS5) that at exactly 1920x1080 the game places its HUD target on the motion
-vectors' memory when the HUD is up (23-25 % garbage motion); 1984x1116 is clean. The VR generator has no passthrough
-for overwritten motion, so a base PS5 at our old `res-1080` default showed blocks in the generated frames (a base-PS5
-tester's photo, 2026-12-04: a car's dash, HUD up). c94 adds `res-1116` and makes it the base-PS5 VR default. Next: the
-tester's VR log at 1116p (`before eye buffer` free memory, blocks gone in a car).
+vectors' memory when the HUD is up (23-25 % garbage motion); 1984x1116 is clean. Keep 1116p as the base-PS5 VR
+default. Issue #9: the classic generator now rejects overwritten motion (upstream `b873742`), showing the current
+real frame with its own stereo depth instead of interpolating through the HUD. Verify in a vehicle on a base PS5
+at 1080p and 720p; the same symptom at 720p has not yet been tied to the same buffer reuse.
 
 ## The start-up refresh measurement reads noisy
 

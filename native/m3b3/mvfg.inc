@@ -288,7 +288,7 @@ static VkBuffer fg_buffer(VmaAllocator allocator, VkDeviceSize bytes, bool mappe
 /* a pass: its set layout (the given descriptor types at bindings 0..n-1), the shared push-constant range, the pipeline */
 static bool fg_pass(VkDevice device, int pass, const VkDescriptorType *types, uint32_t n)
 {
-    VkDescriptorSetLayoutBinding b[8] = {};
+    VkDescriptorSetLayoutBinding b[9] = {};
     for (uint32_t i = 0; i < n; i++)
     {
         b[i].binding = i;
@@ -406,21 +406,21 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     }
     const VkDescriptorType SI = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                            ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    const VkDescriptorType t0[] = {SI, SI, SB, SB}, t1[] = {SB, ST, SB, ST, ST, ST, ST, ST}, t2[] = {ST, SB}, t3[] = {ST, SB, ST, ST},
-                           t4[] = {ST, ST}, t6[] = {CS, CS, ST, SB, SB, SB, ST};
+    const VkDescriptorType t0[] = {SI, SI, SB, SB}, t1[] = {SB, ST, SB, ST, ST, ST, ST, ST, SB},
+                           t2[] = {ST, SB}, t3[] = {ST, SB, ST, ST}, t4[] = {ST, ST}, t6[] = {CS, CS, ST, SB, SB, SB, ST};
     const uint64_t c0 = tsc();
 #if G6_PROF
     lsfg_heap_dump("before MOTION's pipelines");
 #endif
 #if G6_PROF
-    bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 8) && fg_pass(device, 2, t2, 2) &&
+    bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 9) && fg_pass(device, 2, t2, 2) &&
               fg_pass(device, 3, t3, 4) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2);
     lsfg_heap_dump("before MOTION's pass 6");
     ok = ok && fg_pass(device, 6, t6, 7);
     lsfg_heap_dump("after MOTION's pass 6");
     ok = ok && fg_pass(device, 7, t6, 7) && fg_pass(device, 8, t6, 7) && fg_pass(device, 9, t6, 7);
 #else
-    const bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 8) && fg_pass(device, 2, t2, 2) &&
+    const bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 9) && fg_pass(device, 2, t2, 2) &&
                     fg_pass(device, 3, t3, 4) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2) &&
                     fg_pass(device, 6, t6, 7) && fg_pass(device, 7, t6, 7) && fg_pass(device, 8, t6, 7) &&
                     fg_pass(device, 9, t6, 7);
@@ -463,6 +463,7 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     if (tags_mapped)
     {
         memset(tags_mapped, 0xff, 64); /* no frame has a snapshot yet */
+        memset((uint32_t *)tags_mapped + 9, 0, 3 * sizeof(uint32_t)); /* classic's bad-motion votes, one per slot */
         ps5vk_flush_cpu_cache(tags_mapped, 64);
     }
     VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -518,6 +519,7 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     w.image(ST, g_fg_stab[0]);
     w.image(ST, g_fg_stab[1]);
     w.image(ST, g_fg_stab_z);
+    w.buffer(g_fg_tags, 64); /* classic prep: real depth when motion was overwritten */
     w.commit(device);
     g_fg_set_scatter = alloc_set(2);
     w.begin(g_fg_set_scatter);
