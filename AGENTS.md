@@ -206,6 +206,7 @@ Log lines are written as sentences on purpose: grep them for the quoted text abo
 
   | Since | Change (upstream) | Old behaviour back | Live | Evidence / log |
   |---|---|---|---|---|
+  | hud-fixes | HUD in view moves only the fixed HUD's rows; the HUD's hidden originals filled; the fixed HUD held in turns (generator + eye pass); no head turn to the generator while paused (`vrstereo.comp` "THE HUD FIXES", `mvfg_classic.comp` "THE HUD IN A TURN") | `ps5-fg-vr-hud-rows-off`, `-hud-fill-off`, `-hud-lock-off`, `ps5-fg-vr-pause-noturn-off` | yes | VR log `hud: rows / fill / lock / pause ...` |
   | c117 | GPU frame copy-in (`a788fb3`, `copyin.inc`) | `ps5-fg-gpucopy-off` | yes | `docs/vr-tests.md` 2026-12-07; worker `live: frame copy-in on the ...` |
   | c116 | heat-haze input zeroed after resets, Heat haze AUTO stays on (#194, `haze_reset.inc`) | `ps5-fg-haze-reset-off` | yes | worker `haze reset:` |
   | c116 | UI layer search for HUD in view (`1b241ee` + 5N, `dcbprobe.inc` `uiauto_*`) | `ps5-fg-vr-uifind-off` | yes | VR log `hud:` |

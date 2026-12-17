@@ -79,6 +79,9 @@ struct fg_head
     float q_ab[4], q_prev[4]; /* q_prev: A's turn from the frame before it (the VR generator maps A's motion by it) */
 };
 static fg_head g_fg_head = {};
+/* the VR generator's resolve keeps what stays put on the screen through a turn it took out of the motion
+ * (mvfg_classic.comp "THE HUD IN A TURN", hud_mask bit 3; on by default, vr.inc VR_HUD_LOCK_OFF_FLAG clears it) */
+static volatile bool g_fg_hud_turn = true;
 /* the fixed HUD rectangles (minimap, compass) shown from the nearer real frame while the shader sees that overlay up;
  * /data/vivr/ps5-fg-nohudmask turns it off */
 static volatile bool g_fg_hud_mask = true;
@@ -970,7 +973,8 @@ static void fg_run(VkCommandBuffer cmd, bool classic, int pass, VkDescriptorSet 
         c.t1 = pc.t1;
         c.t = pc.t;
         c.half_ = pc.half_;
-        c.hud_mask = (pc.hud_mask & 3u) | ((pc.hud_mask & 32u) != 0u ? 4u : 0u); /* HUD rectangles, 10-bit, HEAD */
+        c.hud_mask = (pc.hud_mask & 3u) | ((pc.hud_mask & 32u) != 0u ? 4u : 0u) | /* HUD rectangles, 10-bit, HEAD */
+                     (g_fg_hud_turn ? 8u : 0u);                                     /* the HUD in a turn */
         c.stale = pc.stale;
         c.rw = lvl_w ? lvl_w : base_w;
         c.rh = lvl_h ? lvl_h : base_h;

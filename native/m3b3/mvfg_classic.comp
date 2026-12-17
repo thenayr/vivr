@@ -29,7 +29,8 @@ layout(push_constant) uniform PC
     float t;       // resolve: this one's time
     uint half_;    // resolve / pyramid: which time (0, 1)
     uint hud_mask; // resolve: bit 0 = fixed HUD rectangles (/data/ps5-fg-nohudmask turns it off);
-                   //          bit 1 = 10-bit HDR display buffers
+                   //          bit 1 = 10-bit HDR display buffers; bit 2 = HEAD (below); bit 3 = with HEAD, what stays
+                   //          put on the screen through the turn is kept (the resolve's "THE HUD IN A TURN")
     uint stale;    // snap: bit 0 = STALE (menu), bit 1 = CUT (camera cut)
     uint rw;       // active render width  (<= MAX_RW; pass 4: src_w; pass 5: fine_w)
     uint rh;       // active render height (<= MAX_RH; pass 4: src_h; pass 5: fine_h)
@@ -601,6 +602,28 @@ void main()
     if (panelA != panelB)
         wA = panelA ? 0.0 : 1.0;
     both_vis = both_vis && !panelA && !panelB;
+    /* THE HUD IN A TURN (hud_mask bit 3, with HEAD; on by default, vr.inc VR_HUD_LOCK_OFF_FLAG clears it). With the turn taken out
+     * of the motion a turning view has no motion left (m ~ 0), so the still-pixel rule below (du < 4.5 && mlen > 2)
+     * no longer saw the HUD: its pixels were blended like the world, A read through the whole turn (head_map) - the
+     * HUD at t of its opacity over the world, and A's HUD (1 - t) strong a whole turn aside (tester 2026-12-09: the
+     * minimap and the top UI "three ghost images" in turns; vrstereo.comp hud_lock holds them in place in the eye
+     * pass). With the bit the turn counts as motion for that rule (turn_px: how far A's sample is from this pixel),
+     * and where both samples are seen, an A sample that is itself still on the screen (the same in A and in B at its
+     * own place: a piece of the HUD the turn carried here, or plain sky / wall, which B shows as well) gets no weight.
+     * Not in a hole: there A is the only one that saw the place. See-through HUD pieces whose background changed are
+     * not still: they stay blended (the generator has no UI layer) */
+    float turn_px = 0.0;
+    if ((pc.hud_mask & 8u) != 0u && head_on())
+    {
+        turn_px = length(qA - c);
+        if (both_vis && turn_px > 2.0)
+        {
+            const ivec2 ia = ivec2(qA);
+            const vec3 ds = abs(fetch(frameA, ia).rgb - fetch(frameB, ia).rgb);
+            if (max(ds.r, max(ds.g, ds.b)) * (hdr() ? 2.15 : 1.0) < 4.5)
+                wA = 0.0;
+        }
+    }
     vec4 o = cA * wA + cB * (1.0 - wA);
 
     /* Screen-space HUD and stationary shadow consistency.
@@ -611,7 +634,7 @@ void main()
     const vec3 dd = abs(a0.rgb - b0.rgb);
     const float du = max(dd.r, max(dd.g, dd.b)) * pq_scale;
     const float mlen = length(m);
-    if (du < 4.5 && mlen > 2.0)
+    if (du < 4.5 && max(mlen, turn_px) > 2.0)
         o = (a0 + b0) * 0.5;
     else if (both_vis && mlen > 3.0)
     {

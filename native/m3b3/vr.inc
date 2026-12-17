@@ -180,6 +180,29 @@ static volatile bool g_vr_aim_ok = false; /* aiming down the sights in first per
  * 0.3 .. 0.95; absent = 0.55 (menu NEAR; owner 2026-12-10 asked for it nearer than the first 0.85, now EDGE). Live */
 #define VR_HUD_PULL_FLAG VIVR_DIR "ps5-fg-vr-hud-pull"
 #define VR_HUD_PULL_DEFAULT 0.55f
+/* THE HUD FIXES (2026-12-09, for four things the tester saw in the headset; vrstereo.comp "THE HUD FIXES"). Each on
+ * by default; a `-off` switch (a file or a folder) brings the old behaviour back, live (the poll, a VR log line
+ * `hud: ...` on a change):
+ * - ROWS: HUD in view moves only the fixed HUD's rows of the strips (the top 17 %, the bottom 20 %); the UI between
+ *   - markers on things in the world - stays where the game drew it. While GTA's phone is up (vr_phone_state_up) the
+ *   whole strips move as before: the phone's rows are not known.
+ * - FILL: the HUD's originals, hidden where the copies are taken from, are filled from the picture around instead of
+ *   blacked out.
+ * - LOCK: in a turn (the camera's turn taken out of the motion, VR_TURN_FLAG) the fixed HUD stays put through a
+ *   block's three frames: the generator keeps what is still on the screen (mvfg.inc g_fg_hud_turn), the eye pass
+ *   shows the fixed HUD's rows unturned where the layer has UI. Not without the turn taken out (VR_TURN_FLAG 0, third
+ *   person at 1): there every pair is drawn from B's pose and Hmd2 turns it, the HUD with it.
+ * - PAUSE NOTURN: while paused (g_vr_paused) no head turn is given to the generator. vr_cam_hook does not run then,
+ *   but vr_block_head's lookup still "finds" a pose: an untagged frame's near plane is the game's own 0.05
+ *   (0x3d4ccccd), which is tag 5's value, so the ring's entry 5 - the last camera call before the pause that had it -
+ *   matches every block (the VR log's `poses found` runs ahead of `camera hooks`: 957 against 803 on 2026-12-09).
+ *   The head's "turn" from the last block's live pose to that old one then went to the generator, which read frame A
+ *   through it: the pause menu's and Settings' text flickered at VR_TURN_FLAG 0 (tester 2026-12-09, two A-B-A
+ *   tests); at 1 the camera's own rows, which do not move in a menu, replace it in first person */
+#define VR_HUD_ROWS_OFF_FLAG VIVR_DIR "ps5-fg-vr-hud-rows-off"
+#define VR_HUD_FILL_OFF_FLAG VIVR_DIR "ps5-fg-vr-hud-fill-off"
+#define VR_HUD_LOCK_OFF_FLAG VIVR_DIR "ps5-fg-vr-hud-lock-off"
+#define VR_PAUSE_NOTURN_OFF_FLAG VIVR_DIR "ps5-fg-vr-pause-noturn-off"
 /* AIMING'S VIEW (owner 2026-12-06: holding L2 "narrows my FOV ... we only see the black border box zoom instead"; read
  * live: the game's view 81 -> 60, the Aim field of view, and the window with it, the picture at true size. c111m's
  * zoom in a window kept: "way too pronounced. let's just have it not zoom at all"). Off (absent or 0): aiming in first
@@ -539,7 +562,12 @@ static volatile bool g_vr_hud = true;                   /* not VR_HUD_OFF_FLAG: 
 static volatile bool g_vr_edge_guide = false;           /* VR_EDGE_GUIDE_FLAG: vrstereo.comp pc.phase bit 5 */
 static volatile bool g_vr_ui_depth = true;              /* not VR_UI_DEPTH_OFF_FLAG: vrstereo.comp pc.phase bit 6 */
 static volatile bool g_vr_ui_show = false;              /* VR_UI_DEPTH_SHOW_FLAG: vrstereo.comp pc.phase bit 7 */
-static volatile uint32_t g_vr_hud_pull = 55;            /* VR_HUD_PULL_FLAG in hundredths (pc.stab bits 8-15) */
+static volatile uint32_t g_vr_hud_pull = 55;            /* VR_HUD_PULL_FLAG in hundredths (pc.stab bits 8-14) */
+static volatile bool g_vr_hud_rows = true;              /* not VR_HUD_ROWS_OFF_FLAG: vrstereo.comp pc.seq bit 30 */
+static volatile bool g_vr_hud_fill = true;              /* not VR_HUD_FILL_OFF_FLAG: vrstereo.comp pc.seq bit 31 */
+static volatile bool g_vr_hud_lock = true;              /* not VR_HUD_LOCK_OFF_FLAG: the eye pass (pc.stab bit 15) and
+                                                         * the generator (g_fg_hud_turn) */
+static volatile bool g_vr_pause_noturn = true;          /* not VR_PAUSE_NOTURN_OFF_FLAG (vr_block_head) */
 static volatile uint64_t g_vr_fp_press_until = 0;       /* tsc: until then the pad hook adds R3 + D-pad right */
 static uint64_t g_vr_frames = 0, g_vr_ok = 0, g_vr_begin_fails = 0, g_vr_queue_full = 0, g_vr_submit_fails = 0;
 static uint64_t g_vr_no_frame = 0, g_vr_device_restarts = 0, g_vr_starts = 0, g_vr_stereo_frames = 0;
@@ -3035,6 +3063,8 @@ static void vr_block_head(uint64_t seq, uint32_t near_bits, uint32_t cam_latest)
     s_run++;
     if (s_run < 2u || g_vr_head_raw)
         return;
+    if (g_vr_pause_noturn && g_vr_paused)
+        return; /* the pose found is an old camera call's, not this frame's (not VR_PAUSE_NOTURN_OFF_FLAG): no turn */
     /* the drawn frame is the camera's pitch P after the head's turn (vr_cam_hook: C P^T H P), so the image turns by
      * the head's turn conjugated by P: P^-1 (A^-1 B) P, P a turn about the tracker's +x (forward -z up to +y) */
     const float ca[4] = {-a.quat[0], -a.quat[1], -a.quat[2], a.quat[3]};
@@ -3501,7 +3531,9 @@ static bool vr_record_begin(uint64_t seq)
      * behind it, so vrstereo.comp's ui_menu (opaque at 3 of 8 points) missed it and its side strips were drawn again
      * inside the view, the menu's lists twice (owner 2026-12-11); the map is opaque and ui_menu still covers it */
     pc.stab = (g_fg_stab_seq == seq ? 1u : 0u) | (g_vr_hud && g_vr_ui_mapped && !g_vr_paused ? 2u : 0u) |
-              (g_vr_hud_pull << 8);
+              (g_vr_hud_pull << 8) |
+              /* the HUD locked in a turned frame (not VR_HUD_LOCK_OFF_FLAG): it reads the UI layer */
+              (g_vr_hud_lock && g_vr_ui_mapped && !g_vr_paused ? 0x8000u : 0u);
     { /* the aiming eye (VR_AIM_EYE_FLAG): pc.stab bits 2-7, signed, +31 = all of the disparity in the left eye (the
        * right one sees the frame as drawn), -31 the reverse; eased over VR_AIM_EYE_EASE_NS. Not bits 16-31: tilt
        * stereo's roll is there (below), and sharing them made the picture jump side to side (console 2026-12-11) */
@@ -3643,6 +3675,10 @@ static uint64_t vr_record_pair(VkCommandBuffer cmd, uint32_t target, int gen, fl
         memcpy(tq.quat, g_vr_turn_q, sizeof(tq.quat));
         vr_quat_matrix(vr_pose_lerp(id, tq, 1.0f - t).quat, pc.rot);
     }
+    /* the HUD fixes' two bits (rows, fill) ride in pc.seq's top bits through the eye pass's dispatches only:
+     * vrstereo.comp's freshness test reads the low 30 bits (hud_rows; bit 31 the fill) */
+    const uint32_t seq = pc.seq;
+    pc.seq |= (g_vr_hud_rows && !vr_phone_state_up() ? 0x40000000u : 0u) | (g_vr_hud_fill ? 0x80000000u : 0u);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vr_st_pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vr_st_layout, 0, 1, &set, 0, nullptr);
     /* the marks are this frame's by their tag: written (one thread per depth texel), read by the warp */
@@ -3660,6 +3696,7 @@ static uint64_t vr_record_pair(VkCommandBuffer cmd, uint32_t target, int gen, fl
     vr_pair_phase(cmd, pc, 3u | turned | guide | show | (tag << 16), (g_vr_eye_w + 7u) / 8u, ((g_vr_eye_h + 1u) / 2u + 7u) / 8u, BLK_PAIR);
     if (tag > VR_LAND_TAGS - VR_LAND_CLEAR_RUN)
         vr_pair_phase(cmd, pc, 2u | (tag << 16), eye_gx, eye_gy, BLK_CLEAR);
+    pc.seq = seq;
     return frame;
 }
 
@@ -5744,6 +5781,29 @@ static bool vr_poll_flag(void)
     vr_ui_poll(g_vr_hud);
     vr_ui_search_poll(); /* the UI layer search: install / re-find the HUD-in-view descriptor (dcbprobe.inc uiauto_*) */
     g_vr_hud_pull = (uint32_t)(vr_read_number(VR_HUD_PULL_FLAG, VR_HUD_PULL_DEFAULT, 0.3f, 0.95f) * 100.0f + 0.5f);
+    { /* the HUD fixes (VR_HUD_ROWS_OFF_FLAG ...): each said when it changes */
+        const bool rows = !sw_on(VR_HUD_ROWS_OFF_FLAG), fill = !sw_on(VR_HUD_FILL_OFF_FLAG),
+                   lock = !sw_on(VR_HUD_LOCK_OFF_FLAG), noturn = !sw_on(VR_PAUSE_NOTURN_OFF_FLAG);
+        if (rows != g_vr_hud_rows)
+            flog(VR_LOG, "hud: rows %s\n",
+                 rows ? "on - HUD in view moves only the top 17 %% and the bottom 20 %% of the side strips; markers "
+                        "between stay where the game draws them (the whole strips while the phone is up)"
+                      : "off - HUD in view moves the whole side strips");
+        if (fill != g_vr_hud_fill)
+            flog(VR_LOG, "hud: fill %s\n", fill ? "on - the HUD's hidden originals filled from the picture around"
+                                                : "off - the HUD's hidden originals black");
+        if (lock != g_vr_hud_lock)
+            flog(VR_LOG, "hud: lock %s\n", lock ? "on - in a turn the fixed HUD stays put (the generator and the eye pass)"
+                                                : "off - the HUD turns with the frame");
+        if (noturn != g_vr_pause_noturn)
+            flog(VR_LOG, "hud: pause %s\n", noturn ? "noturn on - no head turn to the generator while paused"
+                                                   : "noturn off - the generator takes the pose found while paused");
+        g_vr_hud_rows = rows;
+        g_vr_hud_fill = fill;
+        g_vr_hud_lock = lock;
+        g_fg_hud_turn = lock;
+        g_vr_pause_noturn = noturn;
+    }
     g_vr_aim_zoom = vr_read_number(VR_AIM_ZOOM_FLAG, 0.0f, 0.0f, 1.0f) > 0.5f;
     g_vr_move_head = sw_on(VR_MOVE_HEAD_FLAG);
     g_vr_pitch_hold = sw_on(VR_PITCH_HOLD_OFF_FLAG) ? 0.0f
