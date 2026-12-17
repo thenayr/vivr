@@ -10,7 +10,7 @@
 # VIVR — VR for VI
 
 **VR for VI puts the game in your PlayStation VR2 headset:** stereo 3D at 90 Hz, head tracking, eye-tracked
-foveated sharpening and a full in-game menu, on a jailbroken PS5 Pro or PS5 running firmware 13.60. It also adds
+foveated sharpening and a full in-game menu, on a jailbroken PS5 Pro or PS5 with compatible PS VR2 libraries. It also adds
 frame generation on the TV, flight stick and steering wheel support, vehicle spawning and a set of built-in graphics
 patches.
 
@@ -83,8 +83,10 @@ a Logitech G29 steering wheel for everything else, and your own XML patches with
 
 ## Requirements
 
-- **A PS5 Pro or PS5 on firmware 13.60.** VR calls into the system's PS VR2 libraries at 13.60's addresses. On other
-  firmware VIVR checks them, keeps VR off and says so in a notification.
+- **A PS5 Pro or PS5 with matching PS VR2 libraries.** 13.60 is the reference firmware. Experimental profiles cover
+  7.20/7.61, 8.40, 9.00, 10.00/10.01/10.20/10.40/10.60, 11.40/11.60, 12.20/12.40 and 13.00/13.20/13.42.
+  The contributor tested 10.40 on a base PS5. Other versions with the same libraries may match automatically.
+  There is no profile for 12.50–12.70. If no profile matches both libraries, VIVR notifies you and stays on TV.
 - **A jailbreak with kstuff**, and an ELF loader (elfldr on port 9021, or a payload manager).
 - **The game, version 01.002.001** (PPSA38500), with its own eboot.
 - **A PS VR2**, connected by USB and set up, for VR.
@@ -251,8 +253,8 @@ Your XML patches. The page also lists the PS Patch System's own entries: those s
 - **Turn HDR off for VR** (PS5 Settings > Screen and Video > Video Output > HDR). The headset can't show HDR; with
   HDR on the picture is softer and costs more GPU time. For dark scenes raise the game's brightness or VR picture >
   Dark-area lift.
-- **Switch the headset on before starting the game.** Started with it off, the game launches flat; switching it on
-  mid-game starts VR without the VR graphics settings.
+- **Switch the headset on before starting the game.** Otherwise the game launches flat. Older firmware may need a
+  restart to enter VR, and VR graphics settings only apply at launch.
 - **Leave frame-rate patches off in VR** (40 FPS, 60 FPS, and the PS Patch System's 120 Hz forced). VR holds the game
   at an even 30 fps.
 - **Turn the PS Patch System's resolution entries off.** They overwrite VIVR's render resolution.
@@ -314,7 +316,7 @@ game at 40 fps exists (`ps5-fg-vr-hz`), but it goes over budget in busy places.
 
 - **The headset shows the game as a flat screen and the menu never opens.** That is the PS VR2's cinematic mode: VIVR
   did not start. Look for a VIVR notification at launch; it says why. Check the game version (on the home screen,
-  the game > Options > Information): it must be exactly **01.002.001**. Check the firmware (13.60), and that
+  the game > Options > Information): it must be exactly **01.002.001**. Check the firmware (see [Requirements](#requirements)) and that
   `ps5-vi-vr-auto.elf` said *VIVR is running* before you started the game. Then send `ps5-fg-loader.txt`,
   **`ps5-fg-loader-prev.txt`** and `ps5-fg-auto.txt` (see [Logs](#logs)): once the game closes, the launcher arms
   again and moves the session's report to `ps5-fg-loader-prev.txt`.
