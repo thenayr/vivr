@@ -13,17 +13,21 @@
 /* Process names. A payload manager lists running payloads by the name in kinfo_proc's ki_comm, and can end them from
  * that list; a payload that never names itself does not appear there. The name is the main thread's, set the way
  * ps5-payload-dev's own payloads (ftpsrv) set it. A newer copy of a payload ends the older one by the same name, so
- * sending a new build replaces the running one without a console restart. */
-#define AUTO_PROC_NAME "auto-ps5-mvfg.elf" /* the auto-launcher */
-#define ONE_PROC_NAME "ps5-mvfg.elf"        /* the one payload, every variant */
+ * sending a new build replaces the running one without a console restart.
+ * VIVR's own names, after the file it ships (ps5-vi-vr-auto.elf). Until v0.2.2 VIVR used upstream ps5-mvfg's
+ * (auto-ps5-mvfg.elf, ps5-mvfg.elf), so the two launchers ended each other by name; those names are now ps5-mvfg's
+ * alone (mvfg_coexist.inc). A running older VIVR is still replaced: by its lock in VIVR_DIR (ps5fg_auto.c). */
+#define AUTO_PROC_NAME "ps5-vi-vr-auto.elf" /* the auto-launcher */
+#define ONE_PROC_NAME "ps5-vi-vr.elf"        /* the one payload, every variant */
 /* the listing's thread-name field holds 16 characters, so a longer name may be listed cut short: names are compared
- * on their first 16 (the two above still differ there) */
+ * on their first 16 (the names above and ps5-mvfg's still differ there) */
 #define PROC_NAME_CMP 16
 static void proc_set_name(const char *name) {
     (void)syscall(SYS_thr_set_name, -1, name);
 }
-/* ends every other running process with this name; returns how many */
-static int kill_named(const char *name) {
+/* every other running process with this name: up to max pids (and their ki_stat, 4 = stopped, if stat) into pid;
+ * returns how many */
+static int proc_named(const char *name, pid_t *pid, int *stat, int max) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t len = 0;
     if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0)
@@ -35,16 +39,29 @@ static int kill_named(const char *name) {
         return 0;
     }
     int n = 0;
-    for (unsigned char *p = buf; p + sizeof(int) <= buf + len;) {
+    for (unsigned char *p = buf; p + sizeof(int) <= buf + len && n < max;) {
         const struct kinfo_proc *ki = (const struct kinfo_proc *)p;
         if (ki->ki_structsize <= 0)
             break;
-        if (ki->ki_pid != getpid() && strncmp(ki->ki_comm, name, PROC_NAME_CMP) == 0 &&
-            kill(ki->ki_pid, SIGKILL) == 0)
+        if (ki->ki_pid != getpid() && strncmp(ki->ki_comm, name, PROC_NAME_CMP) == 0) {
+            pid[n] = ki->ki_pid;
+            if (stat)
+                stat[n] = ki->ki_stat;
             n++;
+        }
         p += ki->ki_structsize;
     }
     free(buf);
+    return n;
+}
+/* ends every other running process with this name; returns how many */
+static int kill_named(const char *name) {
+    pid_t pid[16];
+    const int found = proc_named(name, pid, NULL, 16);
+    int n = 0;
+    for (int i = 0; i < found; i++)
+        if (kill(pid[i], SIGKILL) == 0)
+            n++;
     return n;
 }
 
@@ -62,15 +79,19 @@ static long long lock_proc_start(pid_t pid) {
         return -1;
     return (long long)kp->ki_start.tv_sec * 1000000LL + (long long)kp->ki_start.tv_usec;
 }
-/* this process takes the lock */
-static void lock_write(const char *path) {
+/* a lock for that process (lock_owner reads it back) */
+static void lock_write_pid(const char *path, pid_t pid) {
     char line[48];
-    const int n = snprintf(line, sizeof(line), "%d %lld\n", (int)getpid(), lock_proc_start(getpid()));
+    const int n = snprintf(line, sizeof(line), "%d %lld\n", (int)pid, lock_proc_start(pid));
     const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0777);
     if (fd >= 0) {
         (void)!write(fd, line, (size_t)n);
         close(fd);
     }
+}
+/* this process takes the lock */
+static void lock_write(const char *path) {
+    lock_write_pid(path, getpid());
 }
 /* the lock's live owner, or 0 (no lock, gone, or a pid reused since). *verified = 1 when its start time matched (only
  * then may it be stopped by force); 0 for an older build's lock without one */

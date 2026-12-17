@@ -259,27 +259,7 @@ static int gp_vr_pro_out(const char *id, int model) {
             return 1;
     return 0;
 }
-/* the PS VR2 connected: its USB device, 054c:0cde (read on the console 2026-12-11 through each /dev/ugenB.A's device
- * descriptor - FreeBSD's USB_GET_DEVICE_DESC; a payload may open them), its node into where */
-#define GP_USB_GET_DEVICE_DESC 0x40125569ul /* _IOR('U', 105, usb_device_descriptor: 18 bytes) */
-static int gp_psvr2(char *where, size_t cap) {
-    for (int b = 0; b < 4; b++)
-        for (int a = 2; a < 10; a++) { /* .1: the root hubs */
-            char path[24];
-            snprintf(path, sizeof(path), "/dev/ugen%d.%d", b, a);
-            const int fd = open(path, O_RDONLY);
-            if (fd < 0)
-                continue;
-            uint8_t dd[18] = {0};
-            const int ok = ioctl(fd, GP_USB_GET_DEVICE_DESC, dd) == 0;
-            close(fd);
-            if (ok && (dd[8] | dd[9] << 8) == 0x054c && (dd[10] | dd[11] << 8) == 0x0cde) {
-                snprintf(where, cap, "%s", path);
-                return 1;
-            }
-        }
-    return 0;
-}
+/* gp_psvr2 (the PS VR2 on USB): mvfg_coexist.inc, shared with the launcher */
 /* VR: libSceHmd2 starts only for a PS VR2 app - attribute3 bit 0x400 in the game's app info, else sceHmd2Initialize
  * returns 0x8a72001f. The bit comes from the system's app database at launch (vr-enable.elf, VR-DESIGN.md); setting it
  * in the running game's record does not work (the sysctl returns 0 and the record stays as it was, console 2026-12-06).
@@ -463,12 +443,46 @@ static int gp_vr_pro_owns(const char *id, int vp, struct gp_vr_pro p) {
     return 0;
 }
 
-/* 0: the game's code is not readable yet (call again); 1: done (applied, skipped or nothing switched on) */
+/* upstream ps5-mvfg's loader armed and running at this launch (mvfg_coexist.inc): the launch is its - 1, said once. A
+ * contested launch must not happen, so this holds at a VR launch too (the launcher pauses ps5-mvfg's loader while a
+ * PS VR2 is connected: it was plugged in after the last check, or the pause failed) and with the autokill switch (the
+ * launcher had not ended it yet) */
+static int gp_mvfg_has_launch(int pid, int vr) {
+    pid_t mvfg = 0, cand[8];
+    int state[8];
+    const int n = proc_named(MVFG_ONE_NAME, cand, state, 8);
+    for (int i = 0; i < n && !mvfg; i++)
+        if (state[i] != MVFG_SSTOP) /* one VIVR's launcher paused (mvfg_coexist.inc) is not armed for this launch */
+            mvfg = cand[i];
+    if (mvfg <= 0)
+        return 0;
+    struct stat st;
+    const int autokill = stat(MVFG_AUTOKILL, &st) == 0;
+    out("launch: left to ps5-mvfg - its loader (%s, pid %d) is armed for game pid %d%s: VIVR writes nothing this time\n",
+        MVFG_ONE_NAME, (int)mvfg, pid,
+        autokill ? " though " MVFG_AUTOKILL " is there (the launcher had not ended it yet)"
+        : vr     ? " though a PS VR2 is connected (connected after the launcher's last check, or the pause failed)"
+                 : "");
+    why(vr ? "ps5-mvfg's loader was armed at a VR launch: the launch was left to it"
+           : "no PS VR2: the launch was left to ps5-mvfg, armed too");
+    if (vr || autokill)
+        notify("VIVR: ps5-mvfg.elf was armed too - starting the game with ps5-mvfg.\n"
+               "For VR, close the game, wait 20 s and start it again.");
+    else
+        notify("VIVR: ps5-mvfg.elf present with no PS VR2 connected - starting the game with ps5-mvfg and its settings.\n"
+               "Disable this with " MVFG_AUTOKILL);
+    return 1;
+}
+
+/* 0: the game's code is not readable yet (call again); 1: done (applied, skipped or nothing switched on); -1: the
+ * launch is upstream ps5-mvfg's (gp_mvfg_has_launch) - nothing written, the loader stands down */
 int one_patch_game(int pid);
 int one_patch_game(int pid) {
     const uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0);
     if (!base)
         return 0;
+    if (gp_mvfg_has_launch(pid, gp_vr_launch(pid)))
+        return -1;
     static int loaded_for; /* the players' files: read once for a game process */
     if (loaded_for != pid) {
         up_load();

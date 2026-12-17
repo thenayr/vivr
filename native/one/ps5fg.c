@@ -386,6 +386,7 @@ static void watch_registrations(pid_t pid, uintptr_t base, const char *when) {
 }
 
 #include "locks.inc" /* the lock files, with the owner's start time (shared with the auto-launcher) */
+#include "mvfg_coexist.inc" /* a launch left to upstream ps5-mvfg; the PS VR2 on USB (shared with the auto-launcher) */
 static int one_cave_compute(pid_t pid, uintptr_t base); /* cave.inc: where our code goes (checks.inc asks it) */
 #include "checks.inc"
 #include "patches.inc" /* the game patches of patches/PPSA38500.xml, applied at launch when switched on */
@@ -1003,7 +1004,7 @@ static int switch_is_normal(const char *sw) {
                                        "noguard", "rcas-low", "rcas-med", "rcas-high", "color-subtle", "color-vivid",
                                        "color-cinema", "wheel-rumble", "wheel-spring", "wheel-deadzone",
                                        "wheel-push-start-off", "wheel-windows", "disclaimer-ok", "game-patches.txt",
-                                       "events-prev.txt", "pad.txt"};
+                                       "events-prev.txt", "pad.txt", "mvfg-autokill", "mvfg-paused.pid"};
     static const char *const START[] = {"flow", "patch-", "xml-"};
     for (size_t i = 0; i < sizeof(SAME) / sizeof(SAME[0]); i++)
         if (!strcmp(sw, SAME[i]))
@@ -1089,6 +1090,10 @@ int main(void) {
         out("armed by the auto-launcher: launch the game whenever you like\n");
     }
     const int m2 = m2inj_main();
+    if (m2 == 4) { /* the launch is upstream ps5-mvfg's (patches.inc gp_mvfg_has_launch said why): nothing written */
+        out("ps5-fg: done\n");
+        return 0;
+    }
     if (m2 == 3) { /* m2inj: no profile - the firmware version could not be read (or a FW_REFUSE_UNKNOWN build) */
         const uint32_t fw = kernel_get_fw_version();
         char msg[160];
