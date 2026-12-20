@@ -68,6 +68,8 @@ static char g_dir[256], g_psp[300], g_psp_set[300], g_ours[300], g_list[300], g_
 #include "../fingerprint.h"
 #include "../game_patches.h"
 #include "../user_patches.inc"
+/* the loader's own (patches.inc), not this test's: used here so -Werror passes */
+__attribute__((unused)) static int (*const g_psp_forces_120hz)(void) = up_psp_forces_120hz;
 
 static int g_fail;
 #define CHECK(c, ...)                                                                                                   \
