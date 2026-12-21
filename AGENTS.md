@@ -155,6 +155,7 @@ Use whatever the owner has; ask, don't install new console software on your own.
 |---|---|---|
 | Nothing happens at launch | `/data/vivr/ps5-fg-auto.txt` | Each cycle logs armed / game started / loaded / closed. No "armed": the launcher isn't running (send it again) |
 | Frame generation doesn't load | loader log, `module loader returned N` and the line before it | 0 = fine; 4 = module start-up failed (see `module_start`); 5 = the game can't write `/data`; 6 = timeout |
+| Game started without VIVR, notification "ps5-mvfg.elf present" | loader `launch: left to ps5-mvfg`, auto log `paused` / `resumed` lines | Upstream ps5-mvfg is also armed and no PS VR2 was connected (or it was plugged in after the launcher's last check, or the pause failed): the launch is ps5-mvfg's by design. `ps5-fg-mvfg-autokill` makes VIVR end it instead |
 | Launch went flat though VR was wanted | loader `launch:` and `headset:` lines | `no PS VR2 is connected`: the headset was off or unplugged when the game started (it scans `/dev/ugen*` for Sony 054c:0cde) |
 | "You need PlayStation VR2" screen | VR log near the start | Something called Hmd2 with no headset; the VR thread must stay behind `vr_hmd_present()` |
 | VR doesn't start | `/data/vivr/ps5-vr.txt`: `init 0x… open 0x…` | `sceHmd2Initialize 0x8a72001f` = the PS VR2 app bit is missing (send `vr-enable.elf` again: a database refresh can undo it); `open` < 0 = no headset; `EnableVrMode` failure = the output gate (loader line `PSVR2 gate (SceSysAvControl) patched`) |
@@ -198,9 +199,15 @@ Log lines are written as sentences on purpose: grep them for the quoted text abo
 - Upstream keeps `/data/ps5-fg/` (v0.10) where VIVR keeps `/data/vivr/`. Other mods find frame generation by
   upstream's paths: the FM radio mod checks only `/data/ps5-fg-auto.pid` and `/data/ps5-lsfg/`, which is why
   `vivr_dirs.inc` makes `/data/ps5-lsfg/` (unseen, the radio writes over `reg_shared`). Upstream ps5-mvfg up to v0.8
-  keeps its own files in `/data`'s root under the same names, and the same process names (`ps5-mvfg.elf`,
-  `auto-ps5-mvfg.elf`): VIVR never moves or reads root files (until c123 a migration took ps5-mvfg's Lossless.dll and
-  switches, issue #2), and two launchers at once replace each other.
+  keeps its own files in `/data`'s root under the same names, and its process names are `ps5-mvfg.elf` and
+  `auto-ps5-mvfg.elf` (v0.8 and v0.10): VIVR never moves or reads root files (until c123 a migration took ps5-mvfg's
+  Lossless.dll and switches, issue #2). VIVR used ps5-mvfg's process names until v0.2.2, so the two launchers ended
+  each other; now VIVR's are `ps5-vi-vr-auto.elf` / `ps5-vi-vr.elf` and the two share launches
+  (`native/one/mvfg_coexist.inc`): no PS VR2 = ps5-mvfg's launch (VIVR's loader writes nothing, loader log
+  `launch: left to ps5-mvfg`); a PS VR2 connected with the game closed = VIVR's launcher SIGSTOPs ps5-mvfg's armed
+  loader (auto log `ps5-mvfg's loader (pid N) paused`) and SIGCONTs it once the headset is gone, never while the game
+  runs or within 20 s of it closing. The pausing is one-sided and not ideal: the proper fix is a shared "launch
+  claimed" check in both projects, to be proposed upstream.
 - **Defaults v0.2.2 changed, with the switch that restores the old behaviour** (a regression after v0.2.1: flip
   these one at a time, the live ones first, before reading code):
 
@@ -214,6 +221,7 @@ Log lines are written as sentences on purpose: grep them for the quoted text abo
   | c115 | 25 s load delay with ps5debug running (`6a97aa5`) | `ps5-fg-nodbgwait` | next launch | loader `a debugger payload is running` |
   | c115 | the menu re-reads every row when it opens (`8d4b78c`) | none (code) | - | - |
   | c115 | `/data/ps5-lsfg/` made for the FM radio mod (`vivr_dirs.inc`) | none (code) | - | - |
+  | mvfg-coexist | own process names; a launch without PS VR2 left to ps5-mvfg when its loader is armed; ps5-mvfg's loader paused while a PS VR2 is connected (`mvfg_coexist.inc`) | `ps5-fg-mvfg-autokill` (VIVR ends ps5-mvfg, takes every launch) | yes (launcher) | loader `launch: left to ps5-mvfg`; auto `ps5-mvfg's loader ... paused` / `resumed` |
   | c123 | nothing in `/data`'s root moved into `/data/vivr` any more (the migration took ps5-mvfg's files, issue #2) | none (code) | - | - |
   | c122 | the loader report rotated before anything logs into it (`-prev` kept the session's report) | none (code) | - | - |
   | c121 | the launcher logs the loader's reason when the game closes without frame generation | none (code) | - | `ps5-fg-auto.txt` `the game closed (...; the loader: ...)` |

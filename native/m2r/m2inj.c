@@ -304,7 +304,8 @@ int M2INJ_VERIFY(int pid, uintptr_t base, int native);
 #endif
 #ifdef M2INJ_PATCH
 /* the one payload (native/one/patches.inc) defines this: apply the game patches switched on, once per new game process
- * and before anything else (the game check included); 0 = the game's code is not readable yet */
+ * and before anything else (the game check included); 0 = the game's code is not readable yet; < 0 = leave this launch
+ * alone (another frame generation payload has it: mvfg_coexist.inc) - m2inj returns 4, nothing written */
 int M2INJ_PATCH(int pid);
 #endif
 
@@ -515,7 +516,12 @@ int main(void) {
         const int tell = pid > 0 && since >= 5000 && (since - 5000) % 30000 < POLL_MS;
 #ifdef M2INJ_PATCH
         if (pid > 0 && pid != patched) {
-            if (!M2INJ_PATCH((int)pid)) {
+            const int pr = M2INJ_PATCH((int)pid);
+            if (pr < 0) {
+                out("the launch is left to another frame generation payload: nothing written\nm2inj: done\n");
+                return 4;
+            }
+            if (!pr) {
                 if (tell)
                     out("found the game (pid %d) %d s ago, but its code cannot be read yet for the game patches - still "
                         "trying\n", (int)pid, since / 1000);
