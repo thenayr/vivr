@@ -339,9 +339,27 @@ images at any head angle, scale feels true in first person).
   formats. Hmd2 takes the T# only with `RegisterBuffers2` (the per-frame SetParam layer has none): a live rewrite of
   the registered T# was ignored and the 10-bit words showed as 8-bit ("rainbow"). Registered from the start: same
   colours, smoother gradients.
-- **HDR is not possible through Hmd2:** its compositor (shader at Hmd2 `+0x9cf00`) ends in the sRGB OETF into a
-  hard-coded 4000×2040 2:10:10:10 UNORM panel buffer (`0x8100090022000000` at `+0x18e47`), no PQ constants anywhere
-  in the module; EnableVrMode takes only `0x2000c`/`0x2000f`; the layer has no colour-space field.
+- **No PQ through Hmd2, and Sony's own PS VR2 HDR is not PQ either.** Hmd2's compositor (shader at Hmd2 `+0x9cf00`)
+  ends in the sRGB OETF into a hard-coded 4000×2040 2:10:10:10 UNORM panel buffer (`0x8100090022000000` at
+  `+0x18e47`), no PQ constants anywhere in the module; EnableVrMode takes only `0x2000c`/`0x2000f`; the layer has no
+  colour-space field. An earlier note here read that as "HDR is not possible": wrong. Horizon Call of the Mountain's
+  eboot (PPSA05666, 2026-12-07) carries Sony's Unreal plugin, whose headset output device is `ACES 1000 nit 2.2 Gamma
+  (PS5 HMD2, HDR)` with `r.HDRHMD2.BT1886MinBlack` and `r.HDRHMD2.SaturationOffset`: a first-party game tone-maps
+  for a 1000-nit range and sends it as 10-bit gamma. It drives the headset with the same `sceHmd2Reprojection*` calls
+  as we do (plus `libSceHmd2ReprojectionPositional`). Nothing public shows PQ on the headset link (Sony: an "HDR
+  video format", no HDR on the PC adapter). So for us HDR is the eye pass's tone map, not a mode to unlock.
+  The white: GTA sets its picture's brightness by its own Paper White (UI white ~95 to ~1030 nits across the
+  slider), not by the console's calibration, so a fixed `-vr-white` (200) suited one setting at best. Tester A/B
+  (2026-12-07, Paper White 30, Max Brightness 2000): 1000 was too dark and no better in the highlights (the panel's
+  top code is the same peak either way), 400-500 beat 200. AUTO (`vr.inc vr_white_auto`) reads Paper White from the
+  game's settings block and uses 1.65 × its UI white. Why, GTA's calibration problems (HDTVTest) and the
+  measurements: [docs/hdr.md](docs/hdr.md).
+- **The HDR frame read by the hardware (2026-12-08).** The eye pass unpacked the game's 2:10:10:10 words by hand (4
+  fetches a bilinear sample, no Catmull-Rom). Now each pair reads its frame through a dummy view whose raw descriptor
+  is ps5vk's own for that image with format word 50 (`lsfg_hdr.inc lh_words`, as LSFG's and FSR3's HDR paths),
+  installed for the pair's dispatches only (`vr.inc vr_record_pair`, pc.phase bit 8); `ps5-fg-vr-hdr-hw-off` is the
+  old path. Tester A/B, four 25 s runs standing still: warp 3.20 / 3.27 ms a block against 4.07 / 4.03, our block
+  6.91 / 6.98 against 7.80 / 7.79, colours the same ([docs/hdr.md](docs/hdr.md)).
 - **Dark scenes:** with GTA's SDR output (the worker logs `display buffers are 10-bit` only for HDR) the headset
   shows GTA's own picture, and dusk and interiors were "really hard to see". Raising GTA's own brightness setting was
   enough ("1.0 looks ok now"). `/data/ps5-fg-vr-gamma` (1 .. 2.5, default 1, live) lifts the headset alone: it
