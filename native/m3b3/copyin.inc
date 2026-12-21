@@ -101,7 +101,11 @@ static void copyin_init(VkDevice device)
     cpi.layout = g_ci_playout;
     cpi.basePipelineIndex = -1;
     if (r == VK_SUCCESS)
+    {
+        lsfg_heap_scope(1); /* the compiler's small blocks from our own arena, not the game's heap (heap.cpp; arena 2's finding 1) */
         r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpi, nullptr, &g_ci_pipe);
+        lsfg_heap_scope(-1);
+    }
     VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 1;

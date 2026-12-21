@@ -103,7 +103,9 @@ static void cal_init(VkDevice device, VmaAllocator allocator)
         ci.stage.module = module;
         ci.stage.pName = "main";
         ci.layout = g_cal_playout;
+        lsfg_heap_scope(1); /* the compiler's small blocks from our own arena, not the game's heap (heap.cpp; arena 2's finding 1) */
         r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &g_cal_pipeline);
+        lsfg_heap_scope(-1);
     }
     if (r == VK_SUCCESS)
     {

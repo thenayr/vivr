@@ -236,7 +236,32 @@ extern "C" void lsfg_heap_arena(void *base, size_t size);     /* heap.cpp: a blo
 extern "C" void lsfg_heap_scope(int delta);                   /* heap.cpp: +1 / -1 around building pipelines */
 extern "C" void lsfg_heap_arena_stats(size_t *size, size_t *used, size_t *live, size_t *peak, unsigned long long *allocs,
                                       unsigned long long *full);
+extern "C" void lsfg_heap_arena_extra(unsigned long long *game_realloc, unsigned long long *extra_cuts, int *extra_maps,
+                                      unsigned long long *map_fails, size_t *extra_peak, unsigned long long *game);
 extern "C" void lsfg_heap_add_chunk(void *base, size_t size); /* heap.cpp: a chunk the module hands over */
+/* the compile arena's state in the worker log (heap.cpp), after MOTION's pipelines or the eye pass's. The arena fix's
+ * counts after "no room for": blocks cut from our extra arenas of direct memory, and requests that still went to the
+ * game's heap - 0 but for reallocs of its own older blocks (a flat launch's eye pass died there, console 2026-12-09) */
+static void flog(const char *path, const char *fmt, ...);
+static void heap_arena_log(bool eye_pass)
+{
+    size_t a_size = 0, a_used = 0, a_live = 0, a_peak = 0, x_peak = 0;
+    unsigned long long a_allocs = 0, a_full = 0, game_re = 0, cuts = 0, fails = 0, game = 0;
+    int maps = 0;
+    lsfg_heap_arena_stats(&a_size, &a_used, &a_live, &a_peak, &a_allocs, &a_full);
+    lsfg_heap_arena_extra(&game_re, &cuts, &maps, &fails, &x_peak, &game);
+    char h[96];
+    if (eye_pass)
+        snprintf(h, sizeof(h), "heap: arena after the eye pass's pipeline: %llu blocks in all", a_allocs);
+    else
+        snprintf(h, sizeof(h), "heap: arena for the shader compiler %zu MiB: MOTION's pipelines took %llu blocks",
+                 a_size >> 20, a_allocs);
+    flog(VIVR_DIR "ps5-worker.txt",
+         "%s, %zu KiB at the most, %zu KiB still held, %llu requests it had no room for (%llu from %d extra "
+         "arenas of 16 MiB, peak %zu KiB%s; %llu to the game's heap, %llu of them reallocs of its own blocks)\n",
+         h, a_peak >> 10, a_live >> 10, a_full, cuts, maps, x_peak >> 10, fails ? ", the kernel refused one" : "", game,
+         game_re);
+}
 #define HEAP_FROM_POOL (64ull << 20) /* the pool's last 64 MiB for the heap, when the kernel gives it no chunk */
 static uint64_t g_heap_from_pool = 0;
 static volatile bool g_stopped = false;
@@ -725,6 +750,11 @@ static void flog(const char *path, const char *fmt, ...)
         close(fd);
     }
 }
+
+/* a VR launch: VR on at start (no VR_OFF_FLAG) and a PS VR2 connected (vr.inc vr_hmd_present), decided once in
+ * module_start before the allocator is made. It sizes the allocator's blocks and leaves out what only a flat session
+ * runs (LSFG's passes, RCAS / colour, FSR3) */
+static bool g_vr_launch = false;
 
 /* start-up timing (console 2026-12-08: ~37 s from the module's load to frame generation running, unexplained):
  * "startup: <step> at +N ms" in the worker log, from the module's start */
@@ -1807,13 +1837,38 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     if (!Vulkan::LoadVulkanDeviceFunctions(device))
         return 7;
 
-    /* 2. VMA allocator */
+    /* 2. VMA allocator. A VR launch (VR on at start, headset connected: vr.inc vr_hmd_present) takes 64 MiB blocks:
+     * by default VMA's blocks on this heap (4 GiB, a "large" one) grow 32/64, 128, 256, 256 MiB (vk_mem_alloc.h
+     * 3.4.0-development, VmaBlockVector::AllocateFromBlockVector: 1/8, 1/4, 1/2 of 256 MiB while smaller than the
+     * largest block so far and at least twice the request; over half a block = its own allocation). The driver's pool
+     * never takes a block back, and the fourth block's 256 MiB did not fit the pool's last 247 MiB, so it came from the
+     * kernel with up to 227 MiB of it idle (mem-review 2026-12-09, five VR launches' addresses). Flat is unchanged.
+     * Only on a PS5 Pro (the direct memory's size, as menu.inc menu_install and native/one/patches.inc tell it): a base
+     * PS5 has no driver pool, every block is the kernel's, and the VR thread keeps VR_HMD2_RESERVE before allocations
+     * that can still open a block (the disparity map, the menu) - a 64 MiB one there can leave Hmd2 less than the
+     * 96 MiB it asks for at once (base-mem's review 2026-12-10, R1; no base PS5 has run 64 MiB blocks). A base PS5 and
+     * a console not known keep VMA's default, as v0.2.4 */
     VmaAllocatorCreateInfo vci = {};
     vci.vulkanApiVersion = VK_API_VERSION_1_1;
     vci.flags = VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT;
     vci.physicalDevice = pd;
     vci.device = device;
     vci.instance = instance;
+#if G6_MVFG && G6_VR
+    {
+        struct stat vr_st;
+        g_vr_launch = stat(VR_OFF_FLAG, &vr_st) != 0 && vr_hmd_present();
+    }
+#endif
+    const int64_t vma_dms = sceKernelGetDirectMemorySize();
+    const bool vma_pro = vma_dms >= (INT64_C(13056) << 20);
+    if (g_vr_launch && vma_pro)
+        vci.preferredLargeHeapBlockSize = 64ull << 20;
+    flog(VIVR_DIR "ps5-worker.txt", "vma: block size %s\n",
+         g_vr_launch && vma_pro ? "64 MiB (a VR launch on a PS5 Pro)"
+         : g_vr_launch          ? "VMA's default (256 MiB, the first ones smaller): a VR launch, but not on a PS5 Pro - 64 "
+                                  "MiB blocks are the Pro's only"
+                                : "VMA's default (256 MiB, the first ones smaller)");
     VmaAllocator allocator = VK_NULL_HANDLE;
     if (vmaCreateAllocator(&vci, &allocator) != VK_SUCCESS)
         return 8;
@@ -1856,8 +1911,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     lsfg::ShaderModules modules;
 #if G6_MVFG
 #if G6_VR
-    struct stat vr_st;
-    const bool lsfg_wanted = stat(VR_OFF_FLAG, &vr_st) == 0 || !vr_hmd_present();
+    const bool lsfg_wanted = !g_vr_launch;
 #else
     const bool lsfg_wanted = true;
 #endif
@@ -2318,27 +2372,13 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
                 mvfg_init(device, allocator);
             }
             lsfg_heap_scope(-1);
-            size_t a_size = 0, a_used = 0, a_live = 0, a_peak = 0;
-            unsigned long long a_allocs = 0, a_full = 0;
-            lsfg_heap_arena_stats(&a_size, &a_used, &a_live, &a_peak, &a_allocs, &a_full);
-            flog(VIVR_DIR "ps5-worker.txt",
-                 "heap: arena for the shader compiler %zu MiB: MOTION's pipelines took %llu blocks, %zu KiB at the most, "
-                 "%zu KiB still held, %llu requests it had no room for\n",
-                 a_size >> 20, a_allocs, a_peak >> 10, a_live >> 10, a_full);
+            heap_arena_log(false);
         }
 #endif
         startup_stamp("generators' pipelines");
 #if G6_VR
         vr_stereo_init(device, allocator); /* step 2's eye pairs (vr.inc), from mvfg's images */
-        {
-            size_t a_size = 0, a_used = 0, a_live = 0, a_peak = 0;
-            unsigned long long a_allocs = 0, a_full = 0;
-            lsfg_heap_arena_stats(&a_size, &a_used, &a_live, &a_peak, &a_allocs, &a_full);
-            flog(VIVR_DIR "ps5-worker.txt",
-                 "heap: arena after the eye pass's pipeline: %llu blocks in all, %zu KiB at the most, %zu KiB still "
-                 "held, %llu requests it had no room for\n",
-                 a_allocs, a_peak >> 10, a_live >> 10, a_full);
-        }
+        heap_arena_log(true);
         vr_start(); /* the PSVR2 output (vr.inc), idle until /data/vivr/ps5-fg-vr */
 #endif
         startup_stamp("VR set up (eye buffers, output thread)");

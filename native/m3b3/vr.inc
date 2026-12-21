@@ -1320,7 +1320,7 @@ static void vr_stereo_init(VkDevice device, VmaAllocator allocator)
         uint32_t *const hands = (uint32_t *)((uint8_t *)mapped + hands_off);
         memset(hands, 0, VR_HANDS_WORDS * 4u); /* every slot: nothing drawn */
         ps5vk_flush_cpu_cache(hands, VR_HANDS_WORDS * 4u);
-        g_vr_dmap = fg_image(device, allocator, FG_RW, FG_RH, VK_FORMAT_R32_SFLOAT);
+        g_vr_dmap = fg_image(device, allocator, g_fg_cap_w, g_fg_cap_h, VK_FORMAT_R32_SFLOAT); /* the ring's size (mvfg.inc) */
         ok = g_vr_dmap != VK_NULL_HANDLE;
     }
     /* Hmd2's lookup tables for lens-matched eye images (vr_warp_fill), filled when the output starts */
@@ -3464,11 +3464,12 @@ static bool vr_record_begin(uint64_t seq)
     vr_stereo_push pc = {};
     pc.seq = (uint32_t)seq;
     /* the depth's active size: the generator's live render size for this frame (the motion descriptor's; a 720p or
-     * 1080p game fills only the top left of the FG_RW x FG_RH buffers - console 2026-12-08: at 720p most of the
-     * picture showed flat and the stereo sat in a box at the top left) */
+     * 1080p game fills only the top left of the ring's buffers - console 2026-12-08: at 720p most of the
+     * picture showed flat and the stereo sat in a box at the top left); otherwise the ring's size (mvfg.inc
+     * g_fg_cap_w x g_fg_cap_h: the depth images and dmap are that size) */
     const bool live = g_fg_round.seq == seq;
-    pc.rw = live ? g_fg_round.rw : FG_RW;
-    pc.rh = live ? g_fg_round.rh : FG_RH;
+    pc.rw = live ? g_fg_round.rw : g_fg_cap_w;
+    pc.rh = live ? g_fg_round.rh : g_fg_cap_h;
     pc.sx = (float)FG_OW / (float)pc.rw;
     pc.sy = (float)FG_OH / (float)pc.rh;
     pc.near_z = g_fg_block_near;

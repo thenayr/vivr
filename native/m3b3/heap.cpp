@@ -406,8 +406,21 @@ static bool direct_free(void *p)
  * own instead: the 32 MiB stack of module_start's thread test, which was never freed or used again. Outside a scope
  * nothing changes; a block is recognised by its address whoever frees it, and whenever.
  * Size classes (16-byte steps to 1 KiB, then four an octave), a free list each, new blocks cut from the top; no
- * splitting or joining - a compile's blocks all come back at its end and the next one asks for the same sizes. With
- * no room left the request goes to the system heap as before. */
+ * splitting or joining - a compile's blocks all come back at its end and the next one asks for the same sizes.
+ * WHEN THE 32 MiB ARE CUT (arena fix, 2026-12-09): the eye pass's compile (vr_stereo_init) outgrew them - a flat launch
+ * died in the compiler, NULL from malloc (`SYSTEM HEAP REFUSED malloc 32816 bytes`, console 2026-12-09, four launches
+ * at 21:07 - 21:10; stack's own worker logs had 88267 requests a launch past the arena, which the game's heap had
+ * still covered in VR). Its live blocks peaked at ~23 MiB of the 32 cut: the rest sat on other sizes' free lists.
+ * So a request the arena's free list and top cannot serve now takes a block cut from an extra arena of our own
+ * direct memory, ARENA_EXTRA_MIB each, mapped the first time one is needed, at most ARENA_EXTRA_MAX of them; only
+ * then the game's heap. The extra arenas stay until the game closes: blocks cut there go on the shared free lists
+ * and can outlive their compile (blocks still held after MOTION's: 542 KiB, console 2026-12-09), and the later
+ * compiles (history, Gap AA, the capture, FSR3, RCAS on first switch-on) reuse them. Sized from the PC (heap.cpp
+ * under lavapipe's compiler, MOTION's 18 pipelines then the eye pass, 2026-12-09): the eye pass took one extra arena,
+ * 4.6 MiB live at its peak (4.9 with batch B's larger shader); the console's compiler (ACO) is another, so 16 MiB a
+ * piece and up to four. Not done: a free block of a larger size lent to a dry one - on the PC it cut the requests
+ * past the arena from 4989 to 101 but not the extra arena's peak (4648 -> 4600 KiB), and raised the live peak by
+ * the lent blocks' unused tails (24.8 -> 27.1 MiB). */
 #define ARENA_CLASSES 100
 #define ARENA_MAGIC 0xA7E4u
 struct arena_hdr { uint32_t cap; uint16_t cls; uint16_t magic; uint64_t pad; }; /* 16 bytes: blocks stay 16-aligned */
@@ -416,6 +429,16 @@ static size_t g_arena_size = 0, g_arena_used = 0, g_arena_live = 0, g_arena_live
 static void *g_arena_free[ARENA_CLASSES];
 static volatile int g_arena_scope = 0;
 static unsigned long long g_arena_allocs = 0, g_arena_full = 0;
+/* the arena fix: the extra arenas (mapped, live, live peak, blocks cut there, maps the kernel refused); requests that
+ * still went to the game's heap inside a compile scope, and of those the reallocs of a block it had given before */
+#define ARENA_EXTRA_MIB 16u
+#define ARENA_EXTRA_MAX 4
+struct arena_extra { uint8_t *base; size_t used; };
+static arena_extra g_extra[ARENA_EXTRA_MAX];
+static int g_nextra = 0;
+static size_t g_extra_live = 0, g_extra_peak = 0;
+static unsigned long long g_extra_cuts = 0, g_extra_map_fails = 0;
+static unsigned long long g_scope_sys = 0, g_scope_sys_realloc = 0;
 
 static uint32_t arena_class(size_t size, size_t *cap)
 {
@@ -434,6 +457,47 @@ static bool arena_on(void)
 {
     return g_arena_base != nullptr && __atomic_load_n(&g_arena_scope, __ATOMIC_ACQUIRE) > 0;
 }
+/* a block of an extra arena? Called without the lock too (free, realloc): an arena's entry is written before the
+ * count that publishes it */
+static bool in_extra(const uint8_t *q)
+{
+    const int n = __atomic_load_n(&g_nextra, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if (q >= g_extra[i].base && q < g_extra[i].base + ((size_t)ARENA_EXTRA_MIB << 20))
+            return true;
+    return false;
+}
+static void *arena_cut(uint8_t *base, size_t *used, size_t size, size_t cap, uint32_t cls)
+{
+    if (*used + cap + sizeof(arena_hdr) > size)
+        return nullptr;
+    arena_hdr *const h = (arena_hdr *)(base + *used);
+    *used += cap + sizeof(arena_hdr);
+    h->cap = (uint32_t)cap;
+    h->cls = (uint16_t)cls;
+    h->magic = ARENA_MAGIC;
+    h->pad = 0;
+    return h + 1;
+}
+/* an extra arena of ARENA_EXTRA_MIB from direct memory (heap lock held), or false */
+static bool arena_extra_map(void)
+{
+    if (g_nextra >= ARENA_EXTRA_MAX)
+        return false;
+    const size_t len = (size_t)ARENA_EXTRA_MIB << 20;
+    int64_t phys = -1;
+    void *addr = nullptr;
+    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), len, LSFG_PAGE, LSFG_DIRECT_TYPE, &phys) !=
+            0 ||
+        sceKernelMapDirectMemory(&addr, len, LSFG_DIRECT_PROT, 0, phys, LSFG_PAGE) != 0 || !addr) {
+        g_extra_map_fails++;
+        return false;
+    }
+    g_extra[g_nextra].base = (uint8_t *)addr;
+    g_extra[g_nextra].used = 0;
+    __atomic_store_n(&g_nextra, g_nextra + 1, __ATOMIC_RELEASE);
+    return true;
+}
 static void *arena_alloc(size_t size)
 {
     size_t cap = 0;
@@ -442,22 +506,32 @@ static void *arena_alloc(size_t size)
     void *p = g_arena_free[cls];
     if (p)
         g_arena_free[cls] = *(void **)p;
-    else if (g_arena_used + cap + sizeof(arena_hdr) <= g_arena_size) {
-        arena_hdr *const h = (arena_hdr *)(g_arena_base + g_arena_used);
-        g_arena_used += cap + sizeof(arena_hdr);
-        h->cap = (uint32_t)cap;
-        h->cls = (uint16_t)cls;
-        h->magic = ARENA_MAGIC;
-        h->pad = 0;
-        p = h + 1;
+    else
+        p = arena_cut(g_arena_base, &g_arena_used, g_arena_size, cap, cls);
+    if (!p) {
+        g_arena_full++; /* the first arena had no room: the extra arenas */
+        while (!p) {
+            if (g_nextra > 0) {
+                arena_extra &x = g_extra[g_nextra - 1];
+                p = arena_cut(x.base, &x.used, (size_t)ARENA_EXTRA_MIB << 20, cap, cls);
+                if (p)
+                    g_extra_cuts++;
+            }
+            if (!p && !arena_extra_map())
+                break;
+        }
     }
     if (p) {
         g_arena_allocs++;
         g_arena_live += cap;
         if (g_arena_live > g_arena_live_peak)
             g_arena_live_peak = g_arena_live;
-    } else
-        g_arena_full++;
+        if (in_extra((const uint8_t *)p)) {
+            g_extra_live += cap;
+            if (g_extra_live > g_extra_peak)
+                g_extra_peak = g_extra_live;
+        }
+    }
     heap_unlock();
     return p;
 }
@@ -465,8 +539,8 @@ static void *arena_alloc(size_t size)
 static size_t arena_cap(const void *p)
 {
     const uint8_t *const q = (const uint8_t *)p;
-    if (!g_arena_base || q < g_arena_base + sizeof(arena_hdr) || q >= g_arena_base + g_arena_size ||
-        ((uintptr_t)q & 15u) != 0)
+    if (!g_arena_base || ((uintptr_t)q & 15u) != 0 ||
+        ((q < g_arena_base + sizeof(arena_hdr) || q >= g_arena_base + g_arena_size) && !in_extra(q)))
         return 0;
     const arena_hdr *const h = (const arena_hdr *)q - 1;
     return h->magic == ARENA_MAGIC && h->cls < ARENA_CLASSES ? h->cap : 0;
@@ -481,6 +555,8 @@ static bool arena_free(void *p)
     *(void **)p = g_arena_free[cls];
     g_arena_free[cls] = p;
     g_arena_live -= cap;
+    if (in_extra((const uint8_t *)p))
+        g_extra_live -= cap;
     heap_unlock();
     return true;
 }
@@ -512,14 +588,32 @@ extern "C" void lsfg_heap_arena_stats(size_t *size, size_t *used, size_t *live, 
     *full = g_arena_full;
     heap_unlock();
 }
+/* the arena fix's counts: blocks cut from the extra arenas, the extra arenas mapped (and the maps the kernel refused),
+ * their live peak, and requests inside a compile scope that still went to the game's heap (of those, reallocs of a
+ * block the game's heap had given before the scope: heap.cpp cannot move one, it does not know its size) */
+extern "C" void lsfg_heap_arena_extra(unsigned long long *game_realloc, unsigned long long *extra_cuts, int *extra_maps,
+                                      unsigned long long *map_fails, size_t *extra_peak, unsigned long long *game)
+{
+    heap_lock();
+    *game_realloc = g_scope_sys_realloc;
+    *extra_cuts = g_extra_cuts;
+    *extra_maps = g_nextra;
+    *map_fails = g_extra_map_fails;
+    *extra_peak = g_extra_peak;
+    *game = g_scope_sys;
+    heap_unlock();
+}
 
 static void lsfg_heap_arena_line(const char *title)
 {
-    char b[256];
+    char b[400];
     char *o = b;
     heap_lock();
     const size_t size = g_arena_size, used = g_arena_used, live = g_arena_live, peak = g_arena_live_peak;
     const unsigned long long allocs = g_arena_allocs, full = g_arena_full;
+    const unsigned long long cuts = g_extra_cuts, game = g_scope_sys, game_re = g_scope_sys_realloc;
+    const size_t extra_peak = g_extra_peak;
+    const int extras = g_nextra;
     heap_unlock();
     o = put_s(o, "-- ");
     o = put_s(o, title);
@@ -535,7 +629,17 @@ static void lsfg_heap_arena_line(const char *title)
     o = put_u(o, allocs);
     o = put_s(o, " blocks handed out, ");
     o = put_u(o, full);
-    o = put_s(o, " requests it had no room for");
+    o = put_s(o, " requests it had no room for (");
+    o = put_u(o, cuts);
+    o = put_s(o, " from ");
+    o = put_u(o, (unsigned long long)extras);
+    o = put_s(o, " extra arenas, peak ");
+    o = put_u(o, extra_peak >> 10);
+    o = put_s(o, " KiB; ");
+    o = put_u(o, game);
+    o = put_s(o, " to the game's heap, ");
+    o = put_u(o, game_re);
+    o = put_s(o, " of them reallocs of its own blocks)");
     *o++ = (char)10;
     heap_write(b, (size_t)(o - b));
 }
@@ -548,6 +652,8 @@ extern "C" void *malloc(size_t size)
             return p;
         if (g_malloc) {
             void *q = g_malloc(size);
+            if (arena_on())
+                __atomic_add_fetch(&g_scope_sys, 1, __ATOMIC_RELAXED);
             heap_note("malloc", size, 1, q);
             return q;
         }
@@ -559,6 +665,8 @@ extern "C" void *malloc(size_t size)
     if (g_malloc) {
         void *q = g_malloc(size);
         g_sys_calls++;
+        if (arena_on())
+            __atomic_add_fetch(&g_scope_sys, 1, __ATOMIC_RELAXED); /* inside a compile: should stay 0 (the arena fix) */
         g_sys_bytes += size;
         if (!q)
             heap_small("malloc", size);
@@ -603,6 +711,8 @@ extern "C" void *calloc(size_t n, size_t s)
     if (g_calloc) {
         void *q = g_calloc(n, s);
         g_sys_calls++;
+        if (arena_on())
+            __atomic_add_fetch(&g_scope_sys, 1, __ATOMIC_RELAXED); /* inside a compile: should stay 0 (the arena fix) */
         g_sys_bytes += total;
         if (!q)
             heap_small("calloc", total);
@@ -643,6 +753,10 @@ extern "C" void *realloc(void *p, size_t size)
     if (g_realloc) {
         void *q = g_realloc(p, size);
         g_sys_calls++;
+        if (arena_on()) { /* a block the game's heap gave before the scope: grown where it lives (size unknown here) */
+            __atomic_add_fetch(&g_scope_sys, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_scope_sys_realloc, 1, __ATOMIC_RELAXED);
+        }
         g_sys_bytes += size;
         if (!q && size)
             heap_small("realloc", size);
@@ -674,6 +788,8 @@ extern "C" int posix_memalign(void **memptr, size_t alignment, size_t size)
     const int rc = g_posix_memalign(memptr, alignment, size);
     g_sys_calls++;
     g_sys_bytes += size;
+    if (arena_on())
+        __atomic_add_fetch(&g_scope_sys, 1, __ATOMIC_RELAXED);
     if (rc != 0)
         heap_small("posix_memalign", size);
     return rc;

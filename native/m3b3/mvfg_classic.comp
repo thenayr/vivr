@@ -18,7 +18,11 @@
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const uint MAX_RW = 2560u, MAX_RH = 1440u, RN = MAX_RW * MAX_RH;
+/* the ring's size, the stride of the snapshot and the keys (upstream #250, 3898674): specialization constants 0 / 1,
+ * 2560x1440 by default; mvfg.inc fg_spv_sized writes the size of the ring it allocated over the defaults */
+layout(constant_id = 0) const uint MAX_RW = 2560u;
+layout(constant_id = 1) const uint MAX_RH = 1440u;
+const uint RN = MAX_RW * MAX_RH;
 
 layout(push_constant) uniform PC
 {
