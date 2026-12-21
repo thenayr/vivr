@@ -376,3 +376,27 @@ half of the CPU path's late flips. The beach is light: QUALITY fitted there with
 yet about the club, where BALANCED already left ~1 ms of the frame. The hand-in stayed at ~27.5 ms with the larger
 resolution and the Pro tier, so it follows the game's frame pacing more than its GPU time [INFERENCE]; the
 still-on-GPU share and game gaps are the measures of GPU load.
+
+## 2026-12-10: the fovea box and foveation under the menu (eye pass speed-ups)
+
+**Setup.** PS5 Pro, standing still, menu shut, 10 s windows (VR log `stages:` and `block:`); the fovea box switched
+live, alternated with the baseline (`base` = box off, `fbox` = box on), two rounds.
+
+| Window | marks | warp | block (ms) | flips/s |
+|---|---|---|---|---|
+| base0-1 | 1.11 | 3.99 | 7.34 | 90.0 |
+| fbox-a-1 | 1.16 | 2.94 | 6.25 | 89.7 |
+| base1-1 | 1.10 | 3.99 | 7.35 | 90.0 |
+| fbox-b-1 | 1.14 | 2.89 | 6.23 | 89.9 |
+| base0-2 | 1.10 | 3.99 | 7.32 | 89.9 |
+| fbox-a-2 | 1.14 | 2.90 | 6.21 | 89.9 |
+| base1-2 | 1.18 | 4.04 | 7.36 | 89.7 |
+| fbox-b-2 | 1.17 | 3.03 | 6.28 | 90.0 |
+
+**Result.** The box saves 1.09-1.13 ms a block, all of it in the warp (3.99 -> 2.9 ms); 90 flips a second held. The
+tester flicked their eyes round the view and saw no picture problem.
+
+**Foveation under the menu / banner / gaze ring** (same session): with foveation kept while one shows, 1.96-2.07 ms a
+block less than every pixel drawn (perf review 2026-12-09 had the full-pixel cost at ~2.3 ms a block, warp 6.45
+against 4.2 ms with the menu open). Tester: looks good. Both went on by default in the testers build that day.
+

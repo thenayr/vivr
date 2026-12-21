@@ -533,6 +533,20 @@ static volatile float g_vr_steady = VR_STEADY_DEFAULT; /* VR_STEADY_FLAG (mvfg.c
 static volatile uint32_t g_vr_hold = VR_HOLD_DEFAULT;  /* VR_HOLD_FLAG (mvfg.comp PASS 1); 0 = off */
 static volatile bool g_vr_fill_mirror = false;         /* VR_FILL_MIRROR_FLAG: vrstereo.comp flags bit 3 */
 static volatile bool g_vr_fovea_show = false;          /* VR_FOVEATE_SHOW_FLAG: vrstereo.comp flags bit 7 */
+/* foveation kept while the menu, a banner or the gaze ring shows (batch B4, perf review 2026-12-09 item 2: every 2x2
+ * block drawn a pixel at a time while one shows cost ~2.3 ms a block, warp 6.45 against 4.2 ms with the menu open):
+ * only the blocks on their rectangles stay full (vrstereo.comp block_full, extras() bit 7). On by default since the
+ * testers build (console 2026-12-10: 1.96-2.07 ms a block saved with the menu open, tester: looks good), live */
+#define VR_OVERLAY_FOVEA_OFF_FLAG VIVR_DIR "ps5-fg-vr-overlay-fovea-off"
+static volatile bool g_vr_overlay_fovea = false;
+/* THE FOVEA BOX (pending-work C1, perf review 2026-12-09 item 1): phase 1 of the eye pass dispatched over a box round
+ * the fovea in each eye instead of both whole eyes (vrfovbox.h sizes it from the fovea word, vrstereo.comp places it
+ * on the word its phase 0 latches; extras() bits 9-20). A block the fovea reaches past the box is drawn by phase 3.
+ * Not while an overlay shows (flags bit 6: the panel's text is phase 1's) nor with foveation off. On by default since
+ * the testers build (console 2026-12-10: 1.09-1.13 ms a block saved, tester: looks good), live */
+#define VR_FOVEA_BOX_OFF_FLAG VIVR_DIR "ps5-fg-vr-fovea-box-off"
+static volatile bool g_vr_fovea_box = false;
+static uint64_t g_vr_fbox_pairs = 0, g_vr_fbox_boxed = 0, g_vr_fbox_px = 0; /* pairs, of them boxed, their box px */
 static volatile bool g_vr_tilt = true;                 /* not VR_TILT_OFF_FLAG: the baseline follows the head's roll */
 static volatile bool g_vr_fp_start = true;              /* not VR_FP_START_OFF_FLAG: vr_fp_tick presses into first person */
 static volatile bool g_vr_hud = true;                   /* not VR_HUD_OFF_FLAG: the HUD's sides drawn again in view */
@@ -561,6 +575,7 @@ static uint8_t g_vr_attr[80];
  * VR_EYES side-by-side textures (guard band, left eye, band, right eye, band) in one host-visible buffer (its mapping
  * is its GPU address): per output set (the block's target), gen 1, gen 2 and the real frame. */
 #include "vrstereo_spv.h"
+#include "vrfovbox.h" /* the fovea box's size (VR_FOVEA_BOX_OFF_FLAG) */
 struct vr_stereo_push
 {
     uint32_t seq, slot, rw, rh;
@@ -825,7 +840,7 @@ static uint32_t g_vr_eye_h = 2160u; /* multiple of 8 */
 static uint32_t g_vr_guard = 384u;  /* a black band before, between and after the eye images, multiple of 32 */
 static uint32_t g_vr_tex_w = 4992u; /* 2*eye_w + 3*guard, a multiple of 64 (vr_tsharp linear rows) */
 static size_t g_vr_eye_bytes = 0;   /* one slot: tex_w * eye_h * 4 */
-static size_t g_vr_land_bytes = 0;  /* phase 0's marks: 2 * eye_w * eye_h * 4 */
+static size_t g_vr_land_bytes = 0;  /* phase 0's marks: 2 * eye_w * eye_h * 4, then the pair's fovea word and box */
 static uint64_t g_vr_stereo_blocks = 0;
 
 /* The window's facing (radians: yaw about +Y, then pitch about +X). Fixed in the room while the head looks within the
@@ -1134,7 +1149,8 @@ static void vr_compute_eye_geom(float s)
         g_vr_tex_w = 2u * g_vr_eye_w + 3u * g_vr_guard;
     }
     g_vr_eye_bytes = (size_t)g_vr_tex_w * g_vr_eye_h * 4u;
-    g_vr_land_bytes = (size_t)2u * g_vr_eye_w * g_vr_eye_h * 4u;
+    /* + the pair's fovea word and its box (vrstereo.comp fovea_word, fbox_word), room to word 64 */
+    g_vr_land_bytes = ((size_t)2u * g_vr_eye_w * g_vr_eye_h + 64u) * 4u;
 }
 
 /* log the free direct memory: the sum of all free extents and the largest, 2 MiB aligned. sceKernelAvailableDirectMemorySize
@@ -3492,6 +3508,15 @@ static bool vr_record_begin(uint64_t seq)
     pc.fov[1] = g_vr_fov[1];
     pc.fov[2] = g_vr_fov[0]; /* the right eye's temple is on its image's right */
     pc.fov[3] = g_vr_fov[1]; /* and its nose on the left */
+    { /* and the extras XOR'd into its low 23 bits (vrstereo.comp extras(): the shader reads the nose from fov[1]):
+       * bit 7 foveation kept under an overlay (VR_OVERLAY_FOVEA_OFF_FLAG); bits 9-20 are the fovea box's, set for
+       * each pair (vr_fovea_box) */
+        const uint32_t x = g_vr_overlay_fovea ? 128u : 0u;
+        uint32_t w;
+        memcpy(&w, &pc.fov[3], sizeof(w));
+        w ^= x;
+        memcpy(&pc.fov[3], &w, sizeof(w));
+    }
     pc.fov[4] = g_vr_fov[2];
     pc.fov[5] = g_vr_fov[3];
     pc.sharp = g_vr_sharp;
@@ -3612,6 +3637,39 @@ static void vr_pair_phase(VkCommandBuffer cmd, vr_stereo_push &pc, uint32_t phas
  * image and the dilated snapshot), at content time t (1 = the real frame). Its number; its render pose is the
  * block's at t (g_vr_frame_pose): B's when the generator kept B's head orientation (vr_block_head). */
 static void sense_hands_fill(uint32_t *w, const vr_pose &render, uint64_t at_us); /* sense.inc: this pair's view */
+/* the fovea box for this pair (VR_FOVEA_BOX_OFF_FLAG): its half sizes (vrfovbox.h, from the fovea word as it is now
+ * and the pair's push constants; the last word's kept) into pc's extras() bits 9-20, and returned; 0 = no box */
+static uint32_t vr_fovea_box(vr_stereo_push &pc)
+{
+    static uint32_t s_key[4] = {}, s_bits = 0;
+    const uint32_t word = g_vr_say ? __atomic_load_n(&g_vr_say[7], __ATOMIC_ACQUIRE) : 0u;
+    uint32_t bits = 0;
+    if (g_vr_fovea_box && !(pc.flags & 64u) && (word >> 24))
+    {
+        const uint32_t key[4] = {word, pc.flags >> 16 & 0xffu, g_vr_eye_w, g_vr_eye_h};
+        if (memcmp(key, s_key, sizeof(key)))
+        {
+            memcpy(s_key, key, sizeof(key));
+            s_bits = vr_fovea_box_bits(word, pc.fov[0], pc.fov[1], pc.fov[4], pc.fov[5],
+                                       (float)(pc.flags >> 16 & 0xffu) * 0.01f, g_vr_eye_w, g_vr_eye_h);
+        }
+        bits = s_bits;
+    }
+    g_vr_fbox_pairs++;
+    if (bits)
+    {
+        g_vr_fbox_boxed++;
+        /* both eyes' boxes: (2 x 32 hx) x (2 x 32 hy) each */
+        g_vr_fbox_px += (uint64_t)(bits & 63u) * (bits >> 6) * 4096u * 2u;
+        uint32_t w, nose;
+        memcpy(&w, &pc.fov[3], sizeof(w));
+        memcpy(&nose, &pc.fov[1], sizeof(nose));
+        w = nose ^ (((w ^ nose) & ~(0xfffu << 9)) | bits << 9);
+        memcpy(&pc.fov[3], &w, sizeof(w));
+    }
+    return bits;
+}
+
 static uint64_t vr_record_pair(VkCommandBuffer cmd, uint32_t target, int gen, float t)
 {
     const uint64_t frame = g_vr_next_frame++;
@@ -3643,6 +3701,7 @@ static uint64_t vr_record_pair(VkCommandBuffer cmd, uint32_t target, int gen, fl
         memcpy(tq.quat, g_vr_turn_q, sizeof(tq.quat));
         vr_quat_matrix(vr_pose_lerp(id, tq, 1.0f - t).quat, pc.rot);
     }
+    const uint32_t fbox = vr_fovea_box(pc); /* the fovea box's half sizes (32 eye px), 0 = phase 1 over both eyes */
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vr_st_pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vr_st_layout, 0, 1, &set, 0, nullptr);
     /* the marks are this frame's by their tag: written (one thread per depth texel), read by the warp */
@@ -3653,7 +3712,9 @@ static uint64_t vr_record_pair(VkCommandBuffer cmd, uint32_t target, int gen, fl
     const uint32_t ui_front = g_vr_ui_depth && g_vr_ui_mapped && !g_vr_paused ? 64u : 0u;
     vr_pair_phase(cmd, pc, 0u | ui_front | (tag << 16), (pc.rw + 7u) / 8u, (pc.rh + 7u) / 8u, BLK_MARK);
     const uint32_t show = g_vr_ui_show && g_vr_ui_mapped ? 128u : 0u; /* vrstereo.comp: the UI tinted green */
-    vr_pair_phase(cmd, pc, 1u | turned | guide | show | (tag << 16), eye_gx, eye_gy, BLK_PAIR); /* the eye images; the bands are black already */
+    /* the eye images (the bands are black already); with the fovea box only over the two eyes' boxes side by side */
+    vr_pair_phase(cmd, pc, 1u | turned | guide | show | (tag << 16), fbox ? (fbox & 63u) * 16u : eye_gx,
+                  fbox ? (fbox >> 6) * 8u : eye_gy, BLK_PAIR);
     /* the periphery's 2x2 blocks, a thread each, when the say header's fovea word is on (vrstereo.comp main). Always
      * dispatched: the word and g_vr_foveate_deg change apart, and without it phase 1 would leave those blocks unwritten.
      * Off: a quarter grid of threads that end at once */
@@ -5678,6 +5739,34 @@ static bool vr_poll_flag(void)
         g_vr_hold = hv;
         flog(VR_LOG, "stereo: a thin line's depth held through %u missed frames%s\n", (unsigned)hv, hv ? "" : " (off)");
     }
+    const bool fb = !sw_on(VR_FOVEA_BOX_OFF_FLAG);
+    if (fb != g_vr_fovea_box)
+        flog(VR_LOG, "fovea box: %s\n",
+             fb ? "on - the eye pass's first phase only over a box round the fovea"
+                : "off (ps5-fg-vr-fovea-box-off) - the eye pass's first phase over both whole eyes");
+    g_vr_fovea_box = fb;
+    {
+        static uint64_t s_fbox_us = 0, s_fbox_p = 0, s_fbox_b = 0, s_fbox_px = 0;
+        const uint64_t fb_now = sceKernelGetProcessTime();
+        if (fb && fb_now >= s_fbox_us)
+        { /* every 10 s while on: how many pairs had a box, and its share of the eyes (the threads phase 1 keeps) */
+            const uint64_t p = g_vr_fbox_pairs - s_fbox_p, b = g_vr_fbox_boxed - s_fbox_b;
+            const uint64_t px = g_vr_fbox_px - s_fbox_px;
+            if (s_fbox_us && p)
+                flog(VR_LOG, "fovea box: %llu of %llu pairs boxed, the boxes %.1f %% of the eyes on average\n",
+                     (unsigned long long)b, (unsigned long long)p,
+                     b ? 100.0 * (double)px / ((double)b * 2.0 * g_vr_eye_w * g_vr_eye_h) : 0.0);
+            s_fbox_us = fb_now + 10000000u, s_fbox_p = g_vr_fbox_pairs, s_fbox_b = g_vr_fbox_boxed;
+            s_fbox_px = g_vr_fbox_px;
+        }
+    }
+    const bool of = !sw_on(VR_OVERLAY_FOVEA_OFF_FLAG);
+    if (of != g_vr_overlay_fovea)
+        flog(VR_LOG, "fovea: %s\n",
+             of ? "kept while the menu, a banner or the gaze ring shows (only their rectangles a pixel at a time)"
+                : "off while the menu, a banner or the gaze ring shows (every pixel worked out; "
+                  "ps5-fg-vr-overlay-fovea-off)");
+    g_vr_overlay_fovea = of;
     const bool mirror = sw_on(VR_FILL_MIRROR_FLAG);
     if (mirror != g_vr_fill_mirror)
     {

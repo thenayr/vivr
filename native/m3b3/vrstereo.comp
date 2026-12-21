@@ -34,6 +34,7 @@
 // The menu panel (binding 8, vr.inc vr_panel_show): the in-game menu's picture (menu_draw.h md_render), placed the same
 // way, under the banner; colour texels (premultiplied RGBA8), the header's first word 0 while the menu is shut.
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 const uint SRC_W = 3840u, SRC_H = 2160u; // the source 4K frame; the eye geometry (eye_w, eye_h, guard, tex_w) is in pc
@@ -82,6 +83,16 @@ uint eye_px(vec4 c)
     const uvec3 q = uvec3(round(clamp(c.rgb, 0.0, 1.0) * 1023.0));
     return q.r | (q.g << 10u) | (q.b << 20u) | (3u << 30u);
 }
+// THE EXTRAS (vr.inc vr_record_begin: switches with no push-constant bit left). Their bits ride in pc.in_r, the right
+// eye's nose tangent, which is the left's (pc.in_l): XOR'd into its low 23 bits, so 0 = in_r == in_l, as every frame
+// before them; the geometry reads in_l. Bit 7: foveation kept while an overlay shows (block_full; off with
+// ps5-fg-vr-overlay-fovea-off); bits 9-14 and 15-20: the fovea box's half width and height in 32 eye px (fbox_half;
+// off with ps5-fg-vr-fovea-box-off). Other branches use bit 8 and bits 0-6, 21-22: keep them free here
+uint extras()
+{
+    const uint x = floatBitsToUint(pc.in_r) ^ floatBitsToUint(pc.in_l);
+    return x < 0x800000u ? x : 0u;
+}
 // black in either format (the guard bands' 0xc0000000 is black in both)
 uint black_px() { return (pc.flags & 4u) != 0u ? 0xc0000000u : 0xff000000u; }
 
@@ -90,7 +101,9 @@ layout(set = 0, binding = 1, rgba16f) uniform readonly image2D dep; // .z = reve
 layout(std430, set = 0, binding = 2) writeonly buffer Eye { uint w[]; } eye;
 layout(std430, set = 0, binding = 3) readonly buffer Tags { uint tag[4]; } tags;
 layout(std430, set = 0, binding = 4) buffer Land { uint v[]; } land; // phase 0's marks: 2 x eye_w x eye_h, the pair's
-                                                                      // tag << 16 | disparity in 1/128 eye px
+                                                                      // tag << 16 | disparity in 1/128 eye px; then
+                                                                      // the pair's fovea word (fovea_word) and its
+                                                                      // box (fbox_word)
 layout(set = 0, binding = 5, r32f) uniform readonly image2D stabz;
 layout(set = 0, binding = 6, r32f) uniform image2D dmap; // phase 0: each depth texel's disparity (eye px), for phase 1
 // the banner: h[0] 1 = shown; h[1] its centre's tangent x in the left eye (the right eye's is minus that: the
@@ -157,10 +170,14 @@ vec4 gaze_at(vec3 ray)
 }
 // foveation (vr.inc vr_gaze_poll; the say header's word 7: x, y tangents, 12 bits each, t x 512 + 2048; bits 24-31
 // the radius in degrees, 0 = off): 1 within that many degrees of where the eyes look, 0 past 4 more. Out there the
-// frame is read bilinear and not sharpened, and the warp runs for one pixel of each 2x2 block (main, phase 3)
+// frame is read bilinear and not sharpened, and the warp runs for one pixel of each 2x2 block (main, phase 3).
+// The word as phase 0 copied it for this pair, after the marks: the gaze thread rewrites the say header's every refresh,
+// and phases 1 and 3 each reading it live could see two gazes - blocks only the second fovea covered were drawn by
+// neither (review 2026-12-08, from the code; not seen on console). The fovea box needs both phases on one gaze
+uint fovea_word() { return land.v[2u * ew() * eh()]; }
 float fovea(vec3 ray)
 {
-    const uint w = say.h[7];
+    const uint w = fovea_word();
     const float r = float(w >> 24u);
     if (r == 0.0)
         return 1.0;
@@ -276,14 +293,14 @@ float hud_pull()
 {
     const uint pull_c = (pc.stab >> 8u) & 0xffu;
     const float pull = pull_c != 0u ? float(pull_c) * 0.01 : 0.85;
-    return pc.tw > pull * min(pc.in_l, pc.in_r) ? pull : 0.0;
+    return pc.tw > pull * pc.in_l ? pull : 0.0;
 }
 vec4 hud_at(vec2 f, float th)
 {
     const float pull = hud_pull();
     if (pull == 0.0)
         return vec4(0.0); // the sides are in view
-    const float v = pull * min(pc.in_l, pc.in_r);
+    const float v = pull * pc.in_l;
     const float sc = min(1.0, 0.82 * pull * min(pc.top, pc.bottom) / th);
     const vec2 t = (f / vec2(0.5 * float(SRC_W), 0.5 * float(SRC_H)) - 1.0) * vec2(pc.tw, th); // window tangents, y down
     const float ty = t.y / sc;
@@ -558,22 +575,85 @@ void splat()
     }
 }
 
+// is the head-frame ray (tangents, z = -1) of eye e on the menu panel's or the banner's rectangle, or near the gaze
+// ring, with a margin of OVERLAY_MARGIN in tangent (a 2x2 block's other pixels, a few eye px even where lens matching
+// spreads them most)? Only the headers' rectangles: a second copy of overlay_at here would grow the shader the game's
+// heap compiles
+const float OVERLAY_MARGIN = 0.02;
+bool overlay_near(vec3 ray, int e)
+{
+    const float sx = e == 0 ? 1.0 : -1.0;
+    if (panel.h[0] != 0u &&
+        all(lessThan(abs(ray.xy - vec2(uintBitsToFloat(panel.h[1]) * sx, uintBitsToFloat(panel.h[2]))),
+                     vec2(uintBitsToFloat(panel.h[3]), uintBitsToFloat(panel.h[4])) + OVERLAY_MARGIN)))
+        return true;
+    if (say.h[0] != 0u &&
+        all(lessThan(abs(ray.xy - vec2(uintBitsToFloat(say.h[1]) * sx, uintBitsToFloat(say.h[2]))),
+                     vec2(uintBitsToFloat(say.h[3]), uintBitsToFloat(say.h[4])) + OVERLAY_MARGIN)))
+        return true;
+    const uint g = panel.h[7]; // gaze_at's ring: alpha 0 past 0.021 from its centre
+    return g != 0u &&
+           length(ray.xy - (vec2(float(g & 0xffffu), float(g >> 16u)) - 32768.0) / 8192.0) < 0.021 + OVERLAY_MARGIN;
+}
+// THE FOVEA BOX (vr.inc VR_FOVEA_BOX_OFF_FLAG, vrfovbox.h): phase 1 dispatched over a box round the fovea in each eye
+// instead of both whole eyes (each of its threads outside the fovea only asked block_full and ended). The host sizes it
+// (extras() bits 9-20: half sizes in 32 eye px, 0 = no box), phase 0 places it on the fovea word it latches
+// (fbox_place: land words 1-3 after the fovea word), so phases 1 and 3 see one box. Phase 1 takes a block only inside
+// it; phase 3 every other block, so a block the fovea reaches past the box is drawn a pixel for four, never left undrawn
+uvec2 fbox_half() { return uvec2((extras() >> 9u) & 63u, (extras() >> 15u) & 63u) * 32u; }
+uint fbox_word(uint i) { return land.v[2u * ew() * eh() + 1u + i]; } // 0, 1: each eye's x; 2: y (even)
+// the image fraction lens matching s puts at tangent t between -lo and hi, kept to the image (warp_u's inverse, as
+// vrfovbox.h vr_fbox_unwarp: the host sizes the box with the same maths)
+float fbox_unwarp(float t, float lo, float hi, float s)
+{
+    const float u = clamp((t + lo) / (lo + hi), 0.0, 1.0);
+    float w = u;
+    if (s > 0.0)
+        [[dont_unroll]] for (int i = 0; i < 6; i++)
+            w -= (warp_u(w, lo, hi, s) - u) / warp_du(w, lo, hi, s);
+    return w;
+}
+void fbox_place(uint word)
+{
+    const uvec2 h = fbox_half();
+    if (h.x == 0u)
+        return;
+    const vec2 g = (vec2(float(word & 0xfffu), float((word >> 12u) & 0xfffu)) - 2048.0) / 512.0;
+    const float ws = float((pc.flags >> 16u) & 0xffu) * 0.01;
+    const float cy = fbox_unwarp(-g.y, pc.top, pc.bottom, ws) * float(eh());
+    [[dont_unroll]] for (uint e = 0u; e < 2u; e++)
+    {
+        const float lt = e == 0u ? pc.out_l : pc.in_l, rt = e == 0u ? pc.in_l : pc.out_l;
+        const float cx = fbox_unwarp(g.x, lt, rt, ws) * float(ew());
+        land.v[2u * ew() * eh() + 1u + e] = uint(clamp(cx - float(h.x), 0.0, float(ew() - 2u * h.x))) & ~1u;
+    }
+    land.v[2u * ew() * eh() + 3u] = uint(clamp(cy - float(h.y), 0.0, float(eh() - 2u * h.y))) & ~1u;
+}
+bool fbox_in(uvec2 o)
+{
+    const uint e = o.x < ew() ? 0u : 1u;
+    return o.x - e * ew() - fbox_word(e) < 2u * fbox_half().x && o.y - fbox_word(2u) < 2u * fbox_half().y;
+}
+
 // foveated: does 2x2 block o0 (even x, y) need each of its pixels worked out - within the fovea or its blend, across
-// the two eyes, or anywhere while the menu panel or a banner shows (their text; flags 64 - a second copy of overlay_at
-// here would grow the shader the game's heap compiles)? Phase 1 does those blocks a pixel a thread, phase 3 the rest
-// one pixel for four; both ask this, so between them every block is drawn once
+// the two eyes, or, while an overlay shows (flags 64), anywhere (their text; a second copy of overlay_at here would
+// grow the shader the game's heap compiles) - or with extras() bit 7 (on unless ps5-fg-vr-overlay-fovea-off) only on
+// the menu panel, the banner or the gaze ring (overlay_near): every block full cost ~2.3 ms a block while the menu was
+// open (perf review 2026-12-09: warp 6.45 against 4.2 ms, same spot). Phase 1 does those blocks a pixel a thread,
+// phase 3 the rest one pixel for four; both ask this, so between them every block is drawn once
 bool block_full(uvec2 o0)
 {
-    if (o0.x + 1u == ew() || (pc.flags & 64u) != 0u)
+    const bool ov = (pc.flags & 64u) != 0u, ov_near = ov && (extras() & 128u) != 0u;
+    if (o0.x + 1u == ew() || (ov && !ov_near))
         return true;
     const int e = o0.x < ew() ? 0 : 1;
     const uint ox = o0.x - uint(e) * ew();
-    const float left_t = e == 0 ? pc.out_l : pc.in_r, right_t = e == 0 ? pc.in_l : pc.out_r;
+    const float left_t = e == 0 ? pc.out_l : pc.in_l, right_t = e == 0 ? pc.in_l : pc.out_r;
     const float ws = float((pc.flags >> 16u) & 0xffu) * 0.01;
     const vec2 w0 = vec2((float(ox) + 0.5) / float(ew()), (float(o0.y) + 0.5) / float(eh()));
     const vec2 wu = ws > 0.0 ? vec2(warp_u(w0.x, left_t, right_t, ws), warp_u(w0.y, pc.top, pc.bottom, ws)) : w0;
     const vec3 ray = vec3(-left_t + wu.x * (left_t + right_t), pc.top - wu.y * (pc.top + pc.bottom), -1.0);
-    return fovea(ray) > 0.0;
+    return fovea(ray) > 0.0 || (ov_near && overlay_near(ray, e));
 }
 
 // eye pixel o's word (x: both eyes side by side, without the bands: the left eye's pixel x is at x + GUARD in the
@@ -594,6 +674,12 @@ void main()
     const uint phase = pc.phase & 3u;
     if (phase == 0u)
     {
+        if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u)
+        {
+            const uint fw = say.h[7];
+            land.v[2u * ew() * eh()] = fw; // this pair's fovea (fovea_word)
+            fbox_place(fw);                // and its box (THE FOVEA BOX)
+        }
         splat();
         return;
     }
@@ -612,13 +698,23 @@ void main()
     // 2026-12-09: 3.0 ms a block with foveation off, at 15 and at 20 degrees alike). One copy of it, no loop around it:
     // called from four places, or once in a loop over the block, the game's heap ran out compiling this shader
     // (console 2026-12-09, twice: radv_shader_spirv_to_nir, nir_opt_copy_prop_vars)
-    const bool blk = phase == 3u, fov = (say.h[7] >> 24u) != 0u;
-    if (blk && !fov)
+    const bool blk = phase == 3u, fov = (fovea_word() >> 24u) != 0u;
+    const uvec2 fbh = fbox_half();
+    const bool boxed = fbh.x != 0u;
+    if (blk && !fov && !boxed)
         return;
-    const uvec2 o = blk ? g * 2u : g;
+    uvec2 o = blk ? g * 2u : g;
+    if (boxed && !blk)
+    { // phase 1 over the fovea box only: the two eyes' boxes side by side (THE FOVEA BOX)
+        const uint e1 = g.x >= 2u * fbh.x ? 1u : 0u;
+        if (g.x >= 4u * fbh.x || g.y >= 2u * fbh.y)
+            return;
+        o = uvec2(e1 * ew() + fbox_word(e1) + g.x - e1 * 2u * fbh.x, fbox_word(2u) + g.y);
+    }
     if (o.x >= 2u * ew() || o.y >= eh())
         return;
-    if (fov && block_full(o & ~uvec2(1u)) == blk)
+    const uvec2 o0 = o & ~uvec2(1u);
+    if ((fov || boxed) && ((!boxed || fbox_in(o0)) && (!fov || block_full(o0))) == blk)
         return; // the other phase's block
     const int e = o.x < ew() ? 0 : 1;
     const uint ox = o.x - uint(e) * ew();
@@ -630,7 +726,7 @@ void main()
     // this eye pixel's ray in the head's frame: the image spans [-left, right] x [top, -bottom] in tangents, the left
     // eye's left edge its temple, the right eye's its nose. Lens matching stores pixel w at rectilinear position wu
     // (Hmd2 looks it up in the tables), and one stored pixel spans wfp rectilinear ones
-    const float left_t = e == 0 ? pc.out_l : pc.in_r, right_t = e == 0 ? pc.in_l : pc.out_r;
+    const float left_t = e == 0 ? pc.out_l : pc.in_l, right_t = e == 0 ? pc.in_l : pc.out_r;
     const float ws = float((pc.flags >> 16u) & 0xffu) * 0.01;
     const vec2 w0 = vec2((float(ox) + 0.5) / float(ew()), (float(o.y) + 0.5) / float(eh()));
     const vec2 wu = ws > 0.0 ? vec2(warp_u(w0.x, left_t, right_t, ws), warp_u(w0.y, pc.top, pc.bottom, ws)) : w0;
